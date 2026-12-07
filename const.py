@@ -25,10 +25,13 @@ CONF_MOVE_THRESHOLD = "move_threshold_m"
 CONF_TRIP_END_TIMEOUT = "trip_end_timeout"
 CONF_STALE_AFTER = "stale_after"
 CONF_DIAGNOSTIC_LOG = "diagnostic_log"
+CONF_VEHICLE_TIME = "vehicle_time"
 CONF_TRACKER = "tracker"
 
 DEFAULT_SMART_POLLING = True
 DEFAULT_DIAGNOSTIC_LOG = False
+# One extra request per new record, so off unless the user turns it on.
+DEFAULT_VEHICLE_TIME = False
 MAX_BACKOFF = 900
 DIAGNOSTIC_LOG_DIR = "tronity_diag"
 DIAGNOSTIC_LOG_MAX_BYTES = 20 * 1024 * 1024

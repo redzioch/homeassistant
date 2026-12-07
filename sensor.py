@@ -14,6 +14,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
     SensorDeviceClass,
 )
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.typing import StateType
 
 from . import TronityEntity
@@ -194,9 +195,12 @@ async def async_setup_entry(
     tracker = hass.data[DOMAIN][config_entry.entry_id].get(CONF_TRACKER)
     if tracker is not None:
         for description in DERIVED_SENSOR_ENTITIES:
-            entities.append(
-                TronityDerivedSensorEntity(coordinator, description, config_entry, tracker)
+            entity_class = (
+                TronityVehicleStateSensorEntity
+                if description.key == "vehicle_state"
+                else TronityDerivedSensorEntity
             )
+            entities.append(entity_class(coordinator, description, config_entry, tracker))
 
     async_add_entities(entities)
 
@@ -281,3 +285,13 @@ class TronityDerivedSensorEntity(SensorEntity, TronityEntity):
         if self.entity_description.attrs_fn is None:
             return None
         return self.entity_description.attrs_fn(self._tracker)
+
+
+class TronityVehicleStateSensorEntity(TronityDerivedSensorEntity, RestoreEntity):
+    """Vehicle state that resumes an open trip after a Home Assistant restart."""
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None and self._tracker.restore(dict(last_state.attributes)):
+            self.async_write_ha_state()

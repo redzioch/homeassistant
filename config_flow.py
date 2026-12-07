@@ -33,8 +33,10 @@ from .const import (
     CONF_TRIP_END_TIMEOUT,
     CONF_STALE_AFTER,
     CONF_DIAGNOSTIC_LOG,
+    CONF_VEHICLE_TIME,
     DEFAULT_SMART_POLLING,
     DEFAULT_DIAGNOSTIC_LOG,
+    DEFAULT_VEHICLE_TIME,
 )
 from .vehicle_state import (
     DEFAULT_MOVE_THRESHOLD_M,
@@ -305,7 +307,8 @@ class CannotConnect(HomeAssistantError):
     """Error to indicate there was a connection problem."""
 
 
-# OptionsFlowWithReload (HA 2025.8+) reloads the entry after saving options.
+# OptionsFlowWithReload (HA 2025.8+) reloads the entry after saving options; on
+# older versions __init__.py registers an update listener that does the same.
 _OptionsFlowBase = getattr(
     config_entries, "OptionsFlowWithReload", config_entries.OptionsFlow
 )
@@ -346,6 +349,10 @@ class TronityOptionsFlow(_OptionsFlowBase):
                     CONF_STALE_AFTER,
                     default=self._current(CONF_STALE_AFTER, DEFAULT_STALE_AFTER),
                 ): vol.All(vol.Coerce(int), vol.Range(min=120, max=86400)),
+                vol.Required(
+                    CONF_VEHICLE_TIME,
+                    default=self._current(CONF_VEHICLE_TIME, DEFAULT_VEHICLE_TIME),
+                ): bool,
                 vol.Required(
                     CONF_DIAGNOSTIC_LOG,
                     default=self._current(CONF_DIAGNOSTIC_LOG, DEFAULT_DIAGNOSTIC_LOG),

@@ -72,6 +72,12 @@ class FakeConfigEntry:
     title: str = "Tronity Vehicle"
     options: dict = field(default_factory=dict)
 
+    def add_update_listener(self, listener):
+        return lambda: None
+
+    def async_on_unload(self, func):
+        return None
+
 
 class FakeTTLCache(dict):
     def __init__(self, maxsize: int, ttl: int) -> None:
@@ -353,6 +359,7 @@ class TestAuthRetryContract(unittest.TestCase):
             ]
         )
         entry = self._entry()
+        entry.options = {self.integration.CONF_VEHICLE_TIME: True}
         asyncio.run(self.integration.async_setup_entry(hass, entry))
         coordinator = hass.data[self.integration.DOMAIN][entry.entry_id][
             self.integration.CONF_DATA_COORDINATOR

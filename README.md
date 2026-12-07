@@ -53,6 +53,41 @@ To monitor data for multiple vehicles, you can set up multiple instances of Tron
 6. Optionally, replace the friendly names and icons in the YAML file with your own preferences.
 7. Click Save to save the changes to the dashboard.
 
+## Vehicle state detection
+
+Many vehicles deliver no speed, driving, ignition or gear data through TRONITY
+(checked for a VW ID.4 in December 2026, which gets a new `last_record` about every
+180 seconds, parked or driving). The integration therefore derives the vehicle state
+from what changes between two consecutive records: the odometer and the position.
+
+| Entity | Meaning |
+|---|---|
+| `vehicle_state` | `parked`, `moving`, `temporary_stop`, `stationary`, `undetermined` or `stale` (`ready` is reserved for a data source that reports it) |
+| `moving` | Odometer or position changed between the last two records |
+| `average_speed` | Straight-line distance over the last record interval, so it reads low on winding roads |
+| `last_record_timestamp` | Time of the last TRONITY record (when TRONITY last asked the car) |
+| `vehicle_last_update` | Time of the car's own data (option "vehicle data time", one extra request per record) |
+| `last_api_update`, `data_age`, `data_fresh` | When Home Assistant last fetched data and how old the record was |
+
+`speed`, `power`, `gear`, `consumption`, `driving`, `ignition` and `ready` entities are
+created only when the API delivers these fields for your vehicle.
+
+Limits: the resolution is one record interval. A stop shorter than that (a red light) is
+not visible, and a car that is switched on but standing cannot be told from a parked one.
+
+Options (Settings > Devices & Services > Tronity > Configure):
+
+- **Time polls to TRONITY record cadence**: polls shortly after a new record is expected.
+  With a poll interval shorter than the cadence this means fewer requests than fixed
+  polling; with a longer interval it never polls more often than the interval you set.
+- **Movement threshold**, **trip end timeout**, **stale after**: thresholds of the state machine.
+- **Read the car's own data time**: off by default, costs one request per new record.
+- **Diagnostic log**: one JSON line per poll in `/config/tronity_diag/<entry_id>.jsonl`,
+  without VIN, token or position, for analysing a test drive.
+
+HTTP 429 responses are honoured (`Retry-After`), other errors back off exponentially up
+to 15 minutes. Home Assistant 2024.11 or newer is required.
+
 ## Contributing
 
 If you would like to contribute to this custom integration, feel free to submit a pull request with your changes.

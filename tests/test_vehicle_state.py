@@ -81,13 +81,18 @@ class TestStateMachine(unittest.TestCase):
             vs.TrackerConfig(move_threshold_m=150, trip_end_timeout=600, stale_after=900)
         )
 
-    def test_no_data_is_unknown(self):
-        self.assertEqual(self.tracker.update(None, T0), vs.STATE_UNKNOWN)
-        self.assertEqual(self.tracker.update({}, T0), vs.STATE_UNKNOWN)
+    def test_no_data_is_none(self):
+        # None is shown by Home Assistant as its own "unknown" state.
+        self.assertIsNone(self.tracker.update(None, T0))
+        self.assertIsNone(self.tracker.update({}, T0))
         self.assertIsNone(self.tracker.data_fresh)
 
-    def test_first_record_unplugged_is_unknown(self):
-        self.assertEqual(feed(self.tracker, record(0)), vs.STATE_UNKNOWN)
+    def test_state_names_do_not_clash_with_ha_states(self):
+        for reserved in ("unknown", "unavailable"):
+            self.assertNotIn(reserved, vs.VEHICLE_STATES)
+
+    def test_first_record_unplugged_is_undetermined(self):
+        self.assertEqual(feed(self.tracker, record(0)), vs.STATE_UNDETERMINED)
         self.assertIsNone(self.tracker.moving)
 
     def test_first_record_plugged_is_parked(self):
@@ -99,10 +104,19 @@ class TestStateMachine(unittest.TestCase):
         )
         self.assertFalse(self.tracker.data_fresh)
 
-    def test_failed_poll_turns_stale_over_time(self):
+    def test_parked_car_stays_parked_when_records_stop(self):
+        # Brands that send no records while the car sleeps must not show stale at night.
         feed(self.tracker, record(0, plugged=True))
         self.assertEqual(
-            self.tracker.update(None, T0 + timedelta(minutes=16)), vs.STATE_STALE
+            self.tracker.update(None, T0 + timedelta(hours=8)), vs.STATE_PARKED
+        )
+        self.assertFalse(self.tracker.data_fresh)
+
+    def test_moving_car_turns_stale_when_records_stop(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1003, lat=LAT + 10 * STEP))
+        self.assertEqual(
+            self.tracker.update(None, T0 + timedelta(minutes=20)), vs.STATE_STALE
         )
 
     def test_standing_without_history_is_stationary_then_parked(self):
@@ -179,7 +193,30 @@ class TestStateMachine(unittest.TestCase):
         feed(self.tracker, record(0, odometer=None, lat=None, lon=None))
         state = feed(self.tracker, record(3, odometer=None, lat=None, lon=None))
         self.assertIsNone(self.tracker.moving)
-        self.assertEqual(state, vs.STATE_UNKNOWN)
+        self.assertEqual(state, vs.STATE_UNDETERMINED)
+
+    def test_single_km_without_gps_is_not_a_trip_start(self):
+        # Rolling 50 m across a kilometre mark must not look like 20 km/h.
+        feed(self.tracker, record(0, odometer=1000, lat=None, lon=None))
+        feed(self.tracker, record(3, odometer=1001, lat=None, lon=None))
+        self.assertFalse(self.tracker.moving)
+
+    def test_single_km_with_small_gps_move_is_not_movement(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1001, lat=LAT + 0.00045))  # about 50 m
+        self.assertFalse(self.tracker.moving)
+
+    def test_single_km_continues_a_moving_trip_without_gps(self):
+        feed(self.tracker, record(0, odometer=1000, lat=None, lon=None))
+        feed(self.tracker, record(3, odometer=1002, lat=None, lon=None))
+        self.assertTrue(self.tracker.moving)
+        feed(self.tracker, record(6, odometer=1003, lat=None, lon=None))
+        self.assertTrue(self.tracker.moving)
+
+    def test_two_km_with_frozen_gps_is_movement(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1002))
+        self.assertTrue(self.tracker.moving)
 
     def test_odometer_backwards_is_ignored(self):
         feed(self.tracker, record(0, odometer=1000))
@@ -198,7 +235,45 @@ class TestStateMachine(unittest.TestCase):
         data = record(0)
         del data["timestamp"]
         del data["lastUpdate"]
-        self.assertEqual(self.tracker.update(data, T0), vs.STATE_UNKNOWN)
+        self.assertIsNone(self.tracker.update(data, T0))
+
+
+class TestRestore(unittest.TestCase):
+    def setUp(self):
+        self.tracker = vs.VehicleStateTracker(
+            vs.TrackerConfig(move_threshold_m=150, trip_end_timeout=600, stale_after=900)
+        )
+
+    def saved(self, last_movement_min, trip_start_min=-20):
+        return {
+            "last_movement": (T0 + timedelta(minutes=last_movement_min)).isoformat(),
+            "trip_start": (T0 + timedelta(minutes=trip_start_min)).isoformat(),
+            "trip_start_odometer_km": 990,
+        }
+
+    def test_restart_during_stop_resumes_trip(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1000))
+        self.assertEqual(self.tracker.state, vs.STATE_STATIONARY)
+        self.assertTrue(self.tracker.restore(self.saved(-2)))
+        self.assertEqual(self.tracker.state, vs.STATE_TEMPORARY_STOP)
+        self.assertEqual(self.tracker.attributes()["trip_distance_km"], 10)
+
+    def test_old_trip_is_not_resumed(self):
+        feed(self.tracker, record(0))
+        feed(self.tracker, record(3))
+        self.assertFalse(self.tracker.restore(self.saved(-30)))
+        self.assertFalse(self.tracker.trip_active)
+
+    def test_restore_ignored_after_movement_seen(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1003, lat=LAT + 10 * STEP))
+        self.assertFalse(self.tracker.restore(self.saved(-2)))
+
+    def test_restore_ignores_junk(self):
+        feed(self.tracker, record(0))
+        self.assertFalse(self.tracker.restore(None))
+        self.assertFalse(self.tracker.restore({"last_movement": "x", "trip_start": None}))
 
 
 class TestPolling(unittest.TestCase):
@@ -232,6 +307,20 @@ class TestPolling(unittest.TestCase):
         self.assertEqual(
             self.tracker.next_poll_delay(last + timedelta(seconds=800), 60), 60
         )
+
+    def test_long_user_interval_is_respected(self):
+        last = T0 + timedelta(minutes=6)
+        for offset in (5, 60, 175, 200):
+            delay = self.tracker.next_poll_delay(last + timedelta(seconds=offset), 3600)
+            self.assertGreaterEqual(delay, 3600)
+            self.assertLessEqual(delay, 3600 + 180)
+
+    def test_long_interval_lands_after_a_record(self):
+        last = T0 + timedelta(minutes=6)
+        now = last + timedelta(seconds=5)
+        delay = self.tracker.next_poll_delay(now, 600)
+        since_record = (now + timedelta(seconds=delay) - last).total_seconds() % 180
+        self.assertAlmostEqual(since_record, 10, delta=1)
 
     def test_never_faster_than_min_delay(self):
         last = T0 + timedelta(minutes=6)

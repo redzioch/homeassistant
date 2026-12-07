@@ -13,6 +13,7 @@ import os
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+import homeassistant.config_entries as ha_config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -41,9 +42,11 @@ from .const import (
     CONF_TRIP_END_TIMEOUT,
     CONF_STALE_AFTER,
     CONF_DIAGNOSTIC_LOG,
+    CONF_VEHICLE_TIME,
     CONF_TRACKER,
     DEFAULT_SMART_POLLING,
     DEFAULT_DIAGNOSTIC_LOG,
+    DEFAULT_VEHICLE_TIME,
     MAX_BACKOFF,
     DIAGNOSTIC_LOG_DIR,
     DIAGNOSTIC_LOG_MAX_BYTES,
@@ -180,8 +183,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
     failures = 0
-    vehicle_time_supported = True
+    vehicle_time_supported = bool(
+        _entry_option(entry, CONF_VEHICLE_TIME, DEFAULT_VEHICLE_TIME)
+    )
     last_vehicle_time_record = None
+    vehicle_time_blocked_until: datetime | None = None
     diagnostic_path = None
     if diagnostic_log:
         config_dir = getattr(getattr(hass, "config", None), "config_dir", None) or "/config"
@@ -335,15 +341,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         last_record.timestamp only tells when TRONITY last asked the car; the
         lastUpdate of the charge endpoint tells how old the car's own data is.
-        Best effort: errors never fail the main update, and the call is switched
-        off for this session after 403/404.
+        Best effort: errors never fail the main update. The call is switched off
+        for this session after 403/404, paused after 429 (Retry-After or one poll
+        interval), and retried on the next poll after a timeout or 5xx.
         """
-        nonlocal vehicle_time_supported, last_vehicle_time_record
+        nonlocal vehicle_time_supported, last_vehicle_time_record, vehicle_time_blocked_until
         if not vehicle_time_supported or record_stamp is None:
             return
         if record_stamp == last_vehicle_time_record:
             return
-        last_vehicle_time_record = record_stamp
+        now = datetime.now(timezone.utc)
+        if vehicle_time_blocked_until is not None and now < vehicle_time_blocked_until:
+            return
         try:
             token = await get_bearer_token(client_id, client_secret)
             session = async_get_clientsession(hass)
@@ -360,10 +369,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         response.status,
                     )
                     return
+                if response.status == 429:
+                    wait = _retry_after_seconds(response.headers.get("Retry-After"))
+                    vehicle_time_blocked_until = now + timedelta(
+                        seconds=max(poll_interval, min(wait or 0, MAX_POLL_INTERVAL))
+                    )
+                    _LOGGER.debug("Tronity charge endpoint rate limited")
+                    return
+                if response.status >= 500:
+                    return  # retried with the next poll
                 if response.status >= 400:
+                    last_vehicle_time_record = record_stamp
                     return
                 payload = await _safe_json_response(response, "vehicle charge")
             tracker.set_vehicle_time(payload.get("lastUpdate"))
+            last_vehicle_time_record = record_stamp
         except Exception as err:  # noqa: BLE001 - optional data, never fatal
             _LOGGER.debug("Tronity vehicle data time not read: %s", err)
 
@@ -421,7 +441,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    if not hasattr(ha_config_entries, "OptionsFlowWithReload"):
+        # HA before 2025.8: reload ourselves so changed options apply at once.
+        entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+
     return True
+
+
+async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload the entry after its options changed."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

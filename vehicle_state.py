@@ -30,7 +30,9 @@ STATE_READY = "ready"
 STATE_MOVING = "moving"
 STATE_TEMPORARY_STOP = "temporary_stop"
 STATE_STATIONARY = "stationary"
-STATE_UNKNOWN = "unknown"
+# Not "unknown": that is Home Assistant's own state for a missing value, and an
+# automation could not tell "no data" from "data, but the state cannot be told".
+STATE_UNDETERMINED = "undetermined"
 STATE_STALE = "stale"
 
 VEHICLE_STATES = [
@@ -39,7 +41,7 @@ VEHICLE_STATES = [
     STATE_MOVING,
     STATE_TEMPORARY_STOP,
     STATE_STATIONARY,
-    STATE_UNKNOWN,
+    STATE_UNDETERMINED,
     STATE_STALE,
 ]
 
@@ -201,7 +203,8 @@ class VehicleStateTracker:
     still_since: datetime | None = None
     trip_start_time: datetime | None = None
     trip_start_odometer: float | None = None
-    state: str = STATE_UNKNOWN
+    # None until the first usable record: Home Assistant shows it as unknown.
+    state: str | None = None
     data_age: float | None = None
     vehicle_time: datetime | None = None
     vehicle_data_age: float | None = None
@@ -232,7 +235,36 @@ class VehicleStateTracker:
         if parsed is not None:
             self.vehicle_time = parsed
 
-    def update(self, data: dict[str, Any] | None, now: datetime) -> str:
+    def restore(self, attributes: dict[str, Any] | None) -> bool:
+        """Resume a trip from the attributes saved before a restart.
+
+        Only used when this run has not seen any movement yet and the saved last
+        movement is recent enough for the trip to still be open. Returns True when
+        the state changed.
+        """
+        if not attributes or self.last_record_time is None:
+            return False
+        if self.last_movement_time is not None or self.moving:
+            return False
+        last_movement = parse_time(attributes.get("last_movement"))
+        trip_start = parse_time(attributes.get("trip_start"))
+        if last_movement is None or trip_start is None:
+            return False
+        if last_movement > self.last_record_time:
+            return False
+        if (self.last_record_time - last_movement).total_seconds() > self.config.trip_end_timeout:
+            return False
+        self.last_movement_time = last_movement
+        self.trip_start_time = trip_start
+        self.trip_start_odometer = to_float(attributes.get("trip_start_odometer_km"))
+        # The car has stood still since its last recorded movement at the latest.
+        if self.still_since is None or last_movement < self.still_since:
+            self.still_since = last_movement
+        old = self.state
+        self.state = self._evaluate()
+        return self.state != old
+
+    def update(self, data: dict[str, Any] | None, now: datetime) -> str | None:
         """Feed one API response (or None after a failed fetch)."""
         if data is not None:
             self.last_api_update = now
@@ -306,10 +338,16 @@ class VehicleStateTracker:
         if odometer_delta is None and distance is None:
             moved = None
         else:
-            moved = bool(
-                (odometer_delta is not None and odometer_delta >= 1)
-                or (distance is not None and distance >= self.config.move_threshold_m)
+            # The odometer counts whole kilometres, so +1 can mean 50 m of rolling
+            # across a kilometre mark. +1 only counts as movement while a trip is
+            # already moving; +2 or more always does (over 1 km travelled).
+            odometer_moved = odometer_delta is not None and (
+                odometer_delta >= 2 or (odometer_delta >= 1 and self.moving is True)
             )
+            position_moved = (
+                distance is not None and distance >= self.config.move_threshold_m
+            )
+            moved = bool(odometer_moved or position_moved)
 
         speed = None
         if seconds > 0 and moved is not None:
@@ -341,26 +379,33 @@ class VehicleStateTracker:
         self.trip_start_time = None
         self.trip_start_odometer = None
 
-    def _evaluate(self) -> str:
+    def _evaluate(self) -> str | None:
         snap = self.snapshot
         if snap is None or self.last_record_time is None:
-            return STATE_UNKNOWN
+            return None
+        state = self._evaluate_record()
         if self.data_age is not None and self.data_age > self.config.stale_after:
-            return STATE_STALE
+            # Some brands stop sending records while the car sleeps: a car last seen
+            # parked stays parked; any other old state is reported as stale.
+            return STATE_PARKED if state == STATE_PARKED else STATE_STALE
+        return state
+
+    def _evaluate_record(self) -> str:
+        snap = self.snapshot
         if self.moving:
             return STATE_MOVING
         if snap.plugged:
             self._end_trip()
             return STATE_PARKED
         if self.still_since is None:
-            return STATE_UNKNOWN
+            return STATE_UNDETERMINED
         still_for = (self.last_record_time - self.still_since).total_seconds()
         if still_for > self.config.trip_end_timeout:
             self._end_trip()
             return STATE_PARKED
         if self.moving is None:
             # Nothing to compare yet (first record after start).
-            return STATE_UNKNOWN
+            return STATE_UNDETERMINED
         if self.trip_active:
             return STATE_TEMPORARY_STOP
         return STATE_STATIONARY
@@ -375,14 +420,24 @@ class VehicleStateTracker:
     ) -> float:
         """Seconds until the next poll, timed for when TRONITY should have a new record.
 
-        Never polls more often than one request per ``min_delay`` and never waits
-        longer than ``base_interval``. When the expected record is late it retries
-        every ``overdue_retry`` seconds for up to two cadences, then falls back to
-        ``base_interval``.
+        With ``base_interval`` shorter than the record cadence it never waits longer
+        than ``base_interval`` and never polls more often than once per
+        ``min_delay``; a late record is retried every ``overdue_retry`` seconds for
+        up to two cadences. With a longer ``base_interval`` it never polls more
+        often than ``base_interval`` and waits at most one cadence longer.
         """
         cadence = self.cadence
         if cadence is None or self.last_record_time is None:
             return base_interval
+        if base_interval >= cadence:
+            # The user asked for polls no more often than base_interval: wait at
+            # least that long, then land just after the next expected record.
+            earliest = now + timedelta(seconds=base_interval)
+            behind = (earliest - self.last_record_time).total_seconds() - margin
+            records = max(1, math.ceil(behind / cadence))
+            expected = self.last_record_time + timedelta(seconds=records * cadence + margin)
+            delay = (expected - now).total_seconds()
+            return max(base_interval, min(delay, base_interval + cadence))
         expected = self.last_record_time + timedelta(seconds=cadence + margin)
         delay = (expected - now).total_seconds()
         if delay >= min_delay:
@@ -407,6 +462,7 @@ class VehicleStateTracker:
             "moving": self.moving,
             "trip_active": self.trip_active,
             "trip_start": self.trip_start_time.isoformat() if self.trip_start_time else None,
+            "trip_start_odometer_km": self.trip_start_odometer,
             "trip_distance_km": trip_distance,
             "last_movement": self.last_movement_time.isoformat()
             if self.last_movement_time

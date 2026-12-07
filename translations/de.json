@@ -41,7 +41,8 @@
                     "move_threshold_m": "Bewegungsschwelle zwischen Datensätzen (m)",
                     "trip_end_timeout": "Fahrtende nach Stillstand (Sekunden)",
                     "stale_after": "Daten veraltet nach (Sekunden)",
-                    "diagnostic_log": "Diagnoseprotokoll schreiben (/config/tronity_diag)"
+                    "diagnostic_log": "Diagnoseprotokoll schreiben (/config/tronity_diag)",
+                    "vehicle_time": "Datenzeit des Fahrzeugs lesen (eine zusätzliche Anfrage pro Datensatz)"
                 }
             }
         }
@@ -56,8 +57,8 @@
                     "moving": "In Fahrt",
                     "temporary_stop": "Kurzer Halt",
                     "stationary": "Stillstand",
-                    "unknown": "Unbekannt",
-                    "stale": "Veraltete Daten"
+                    "stale": "Veraltete Daten",
+                    "undetermined": "Unbestimmt"
                 }
             }
         }

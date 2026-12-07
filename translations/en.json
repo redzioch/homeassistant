@@ -41,7 +41,8 @@
                     "move_threshold_m": "Movement threshold between records (m)",
                     "trip_end_timeout": "Trip end after standing still (seconds)",
                     "stale_after": "Data is stale after (seconds)",
-                    "diagnostic_log": "Write diagnostic log (road test, /config/tronity_diag)"
+                    "diagnostic_log": "Write diagnostic log (road test, /config/tronity_diag)",
+                    "vehicle_time": "Read the car's own data time (one extra request per record)"
                 }
             }
         }
@@ -56,8 +57,8 @@
                     "moving": "Moving",
                     "temporary_stop": "Temporary stop",
                     "stationary": "Stationary",
-                    "unknown": "Unknown",
-                    "stale": "Stale data"
+                    "stale": "Stale data",
+                    "undetermined": "Undetermined"
                 }
             }
         }
