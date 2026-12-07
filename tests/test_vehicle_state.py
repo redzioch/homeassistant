@@ -1,0 +1,243 @@
+import importlib.util
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+MODULE_FILE = Path(__file__).resolve().parents[1] / "vehicle_state.py"
+spec = importlib.util.spec_from_file_location("tronity_vehicle_state", MODULE_FILE)
+vs = importlib.util.module_from_spec(spec)
+sys.modules["tronity_vehicle_state"] = vs
+spec.loader.exec_module(vs)
+
+T0 = datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
+LAT, LON = 52.0, 21.0
+# About 0.0018 degrees of latitude is 200 m.
+STEP = 0.0018
+
+
+def ms(dt):
+    return int(dt.timestamp() * 1000)
+
+
+def record(minutes, odometer=1000, lat=LAT, lon=LON, plugged=False, **extra):
+    data = {
+        "odometer": odometer,
+        "range": 200,
+        "level": 50,
+        "charging": "Disconnected",
+        "plugged": plugged,
+        "chargerPower": 0,
+        "chargeRemainingTime": None,
+        "latitude": lat,
+        "longitude": lon,
+        "status": None,
+        "timestamp": ms(T0 + timedelta(minutes=minutes)),
+        "lastUpdate": ms(T0 + timedelta(minutes=minutes)),
+    }
+    data.update(extra)
+    return data
+
+
+def feed(tracker, data, minutes_after_record=0.5):
+    record_time = vs.parse_time(data.get("timestamp")) if data else None
+    now = (record_time or T0) + timedelta(minutes=minutes_after_record)
+    return tracker.update(data, now)
+
+
+class TestParsing(unittest.TestCase):
+    def test_parse_time_variants(self):
+        self.assertEqual(vs.parse_time(ms(T0)), T0)
+        self.assertEqual(vs.parse_time(T0.timestamp()), T0)
+        self.assertEqual(vs.parse_time("2026-12-07T18:00:00.000Z"), T0)
+        self.assertEqual(vs.parse_time(str(ms(T0))), T0)
+        for bad in (None, 0, -5, False, True, "", "nonsense", float("nan"), {}):
+            self.assertIsNone(vs.parse_time(bad), bad)
+
+    def test_to_float_does_not_turn_missing_into_zero(self):
+        self.assertIsNone(vs.to_float(None))
+        self.assertIsNone(vs.to_float(False))
+        self.assertIsNone(vs.to_float("abc"))
+        self.assertEqual(vs.to_float(0), 0.0)
+        self.assertEqual(vs.to_float("52.1"), 52.1)
+
+    def test_to_bool(self):
+        self.assertIsNone(vs.to_bool(None))
+        self.assertIsNone(vs.to_bool("maybe"))
+        self.assertFalse(vs.to_bool(0))
+        self.assertFalse(vs.to_bool(False))
+        self.assertTrue(vs.to_bool("true"))
+
+    def test_snapshot_ignores_invalid_position(self):
+        self.assertFalse(vs.Snapshot.from_record(record(0, lat=0, lon=0)).has_position)
+        self.assertFalse(vs.Snapshot.from_record(record(0, lat=None)).has_position)
+        self.assertFalse(vs.Snapshot.from_record(record(0, lat=123.0)).has_position)
+        self.assertTrue(vs.Snapshot.from_record(record(0, lat="52.0", lon="21.0")).has_position)
+
+
+class TestStateMachine(unittest.TestCase):
+    def setUp(self):
+        self.tracker = vs.VehicleStateTracker(
+            vs.TrackerConfig(move_threshold_m=150, trip_end_timeout=600, stale_after=900)
+        )
+
+    def test_no_data_is_unknown(self):
+        self.assertEqual(self.tracker.update(None, T0), vs.STATE_UNKNOWN)
+        self.assertEqual(self.tracker.update({}, T0), vs.STATE_UNKNOWN)
+        self.assertIsNone(self.tracker.data_fresh)
+
+    def test_first_record_unplugged_is_unknown(self):
+        self.assertEqual(feed(self.tracker, record(0)), vs.STATE_UNKNOWN)
+        self.assertIsNone(self.tracker.moving)
+
+    def test_first_record_plugged_is_parked(self):
+        self.assertEqual(feed(self.tracker, record(0, plugged=True)), vs.STATE_PARKED)
+
+    def test_stale_record_is_stale(self):
+        self.assertEqual(
+            feed(self.tracker, record(0), minutes_after_record=20), vs.STATE_STALE
+        )
+        self.assertFalse(self.tracker.data_fresh)
+
+    def test_failed_poll_turns_stale_over_time(self):
+        feed(self.tracker, record(0, plugged=True))
+        self.assertEqual(
+            self.tracker.update(None, T0 + timedelta(minutes=16)), vs.STATE_STALE
+        )
+
+    def test_standing_without_history_is_stationary_then_parked(self):
+        feed(self.tracker, record(0))
+        self.assertEqual(feed(self.tracker, record(3)), vs.STATE_STATIONARY)
+        self.assertEqual(feed(self.tracker, record(6)), vs.STATE_STATIONARY)
+        self.assertEqual(feed(self.tracker, record(9)), vs.STATE_STATIONARY)
+        self.assertEqual(feed(self.tracker, record(12)), vs.STATE_PARKED)
+
+    def test_trip_with_temporary_stop_and_end(self):
+        feed(self.tracker, record(0, odometer=1000))
+        self.assertEqual(
+            feed(self.tracker, record(3, odometer=1002, lat=LAT + 10 * STEP)),
+            vs.STATE_MOVING,
+        )
+        self.assertTrue(self.tracker.trip_active)
+        self.assertIsNotNone(self.tracker.last_interval.average_speed_kmh)
+        # Standing still for one full interval: temporary stop, trip still active.
+        self.assertEqual(
+            feed(self.tracker, record(6, odometer=1002, lat=LAT + 10 * STEP)),
+            vs.STATE_TEMPORARY_STOP,
+        )
+        self.assertEqual(self.tracker.last_interval.average_speed_kmh, 0.0)
+        # Moving again.
+        self.assertEqual(
+            feed(self.tracker, record(9, odometer=1004, lat=LAT + 20 * STEP)),
+            vs.STATE_MOVING,
+        )
+        self.assertEqual(self.tracker.attributes()["trip_distance_km"], 4)
+        # Standing until the trip end timeout passes.
+        lat = LAT + 20 * STEP
+        for minute in (12, 15, 18):
+            self.assertEqual(
+                feed(self.tracker, record(minute, odometer=1004, lat=lat)),
+                vs.STATE_TEMPORARY_STOP,
+            )
+        self.assertEqual(
+            feed(self.tracker, record(21, odometer=1004, lat=lat)), vs.STATE_PARKED
+        )
+        self.assertFalse(self.tracker.trip_active)
+
+    def test_plugging_in_ends_trip(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1003, lat=LAT + 10 * STEP))
+        self.assertEqual(
+            feed(self.tracker, record(6, odometer=1003, lat=LAT + 10 * STEP, plugged=True)),
+            vs.STATE_PARKED,
+        )
+        self.assertFalse(self.tracker.trip_active)
+
+    def test_gps_jitter_is_not_movement(self):
+        feed(self.tracker, record(0))
+        feed(self.tracker, record(3, lat=LAT + 0.0003))  # about 33 m
+        self.assertFalse(self.tracker.moving)
+
+    def test_slow_traffic_detected_by_position_without_odometer_change(self):
+        feed(self.tracker, record(0, odometer=1000))
+        state = feed(self.tracker, record(3, odometer=1000, lat=LAT + 2 * STEP))
+        self.assertEqual(state, vs.STATE_MOVING)
+
+    def test_duplicate_record_does_not_change_verdict(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=1002, lat=LAT + 10 * STEP))
+        again = record(3, odometer=1002, lat=LAT + 10 * STEP)
+        self.assertEqual(feed(self.tracker, again, minutes_after_record=1), vs.STATE_MOVING)
+        self.assertFalse(self.tracker.new_record)
+
+    def test_older_record_is_ignored(self):
+        feed(self.tracker, record(3, odometer=1002))
+        feed(self.tracker, record(0, odometer=1000))
+        self.assertEqual(self.tracker.snapshot.odometer, 1002)
+
+    def test_missing_odometer_and_position_gives_unknown_movement(self):
+        feed(self.tracker, record(0, odometer=None, lat=None, lon=None))
+        state = feed(self.tracker, record(3, odometer=None, lat=None, lon=None))
+        self.assertIsNone(self.tracker.moving)
+        self.assertEqual(state, vs.STATE_UNKNOWN)
+
+    def test_odometer_backwards_is_ignored(self):
+        feed(self.tracker, record(0, odometer=1000))
+        feed(self.tracker, record(3, odometer=999))
+        self.assertIsNone(self.tracker.last_interval.odometer_delta_km)
+        self.assertFalse(self.tracker.moving)  # position known and unchanged
+
+    def test_null_false_zero_fields_are_kept_apart(self):
+        feed(self.tracker, record(0, odometer=0, plugged=None))
+        self.assertEqual(self.tracker.snapshot.odometer, 0.0)
+        self.assertIsNone(self.tracker.snapshot.plugged)
+        feed(self.tracker, record(3, odometer=0, plugged=False))
+        self.assertIs(self.tracker.snapshot.plugged, False)
+
+    def test_record_without_timestamp_is_unknown(self):
+        data = record(0)
+        del data["timestamp"]
+        del data["lastUpdate"]
+        self.assertEqual(self.tracker.update(data, T0), vs.STATE_UNKNOWN)
+
+
+class TestPolling(unittest.TestCase):
+    def setUp(self):
+        self.tracker = vs.VehicleStateTracker()
+        for minute in (0, 3, 6):
+            feed(self.tracker, record(minute))
+
+    def test_cadence_estimate(self):
+        self.assertEqual(self.tracker.cadence, 180)
+
+    def test_no_cadence_uses_base_interval(self):
+        fresh = vs.VehicleStateTracker()
+        feed(fresh, record(0))
+        self.assertEqual(fresh.next_poll_delay(T0, 60), 60)
+
+    def test_poll_is_timed_after_expected_record(self):
+        last = T0 + timedelta(minutes=6)
+        # 170 s before the next record is due: wait the base interval.
+        self.assertEqual(self.tracker.next_poll_delay(last + timedelta(seconds=10), 60), 60)
+        # 40 s before: wait until 10 s after the expected record.
+        self.assertEqual(
+            self.tracker.next_poll_delay(last + timedelta(seconds=140), 60), 50
+        )
+
+    def test_overdue_record_retries_then_backs_off(self):
+        last = T0 + timedelta(minutes=6)
+        self.assertEqual(
+            self.tracker.next_poll_delay(last + timedelta(seconds=200), 60), 30
+        )
+        self.assertEqual(
+            self.tracker.next_poll_delay(last + timedelta(seconds=800), 60), 60
+        )
+
+    def test_never_faster_than_min_delay(self):
+        last = T0 + timedelta(minutes=6)
+        delay = self.tracker.next_poll_delay(last + timedelta(seconds=185), 60)
+        self.assertGreaterEqual(delay, 15)
+
+
+if __name__ == "__main__":
+    unittest.main()

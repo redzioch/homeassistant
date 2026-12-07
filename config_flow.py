@@ -28,6 +28,18 @@ from .const import (
     CONF_VEHICLE_ID,
     CONF_VEHICLES_URL,
     CONF_DISPLAY_NAME,
+    CONF_SMART_POLLING,
+    CONF_MOVE_THRESHOLD,
+    CONF_TRIP_END_TIMEOUT,
+    CONF_STALE_AFTER,
+    CONF_DIAGNOSTIC_LOG,
+    DEFAULT_SMART_POLLING,
+    DEFAULT_DIAGNOSTIC_LOG,
+)
+from .vehicle_state import (
+    DEFAULT_MOVE_THRESHOLD_M,
+    DEFAULT_STALE_AFTER,
+    DEFAULT_TRIP_END_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -161,7 +173,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry):
         """Create the options flow."""
-        return TronityOptionsFlow(config_entry)
+        return TronityOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -293,11 +305,53 @@ class CannotConnect(HomeAssistantError):
     """Error to indicate there was a connection problem."""
 
 
-class TronityOptionsFlow(config_entries.OptionsFlow):
-    """Handle Tronity options."""
+# OptionsFlowWithReload (HA 2025.8+) reloads the entry after saving options.
+_OptionsFlowBase = getattr(
+    config_entries, "OptionsFlowWithReload", config_entries.OptionsFlow
+)
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        self.config_entry = config_entry
+
+class TronityOptionsFlow(_OptionsFlowBase):
+    """Handle Tronity options.
+
+    The config entry is provided by Home Assistant as ``self.config_entry``;
+    assigning it in ``__init__`` is no longer allowed since HA 2025.12.
+    """
+
+    def _current(self, key: str, default: Any) -> Any:
+        return self.config_entry.options.get(
+            key, self.config_entry.data.get(key, default)
+        )
+
+    def _schema(self) -> vol.Schema:
+        return vol.Schema(
+            {
+                vol.Required(
+                    CONF_POLL_INTERVAL,
+                    default=self._current(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
+                ): int,
+                vol.Required(
+                    CONF_SMART_POLLING,
+                    default=self._current(CONF_SMART_POLLING, DEFAULT_SMART_POLLING),
+                ): bool,
+                vol.Required(
+                    CONF_MOVE_THRESHOLD,
+                    default=self._current(CONF_MOVE_THRESHOLD, DEFAULT_MOVE_THRESHOLD_M),
+                ): vol.All(vol.Coerce(int), vol.Range(min=20, max=5000)),
+                vol.Required(
+                    CONF_TRIP_END_TIMEOUT,
+                    default=self._current(CONF_TRIP_END_TIMEOUT, DEFAULT_TRIP_END_TIMEOUT),
+                ): vol.All(vol.Coerce(int), vol.Range(min=60, max=7200)),
+                vol.Required(
+                    CONF_STALE_AFTER,
+                    default=self._current(CONF_STALE_AFTER, DEFAULT_STALE_AFTER),
+                ): vol.All(vol.Coerce(int), vol.Range(min=120, max=86400)),
+                vol.Required(
+                    CONF_DIAGNOSTIC_LOG,
+                    default=self._current(CONF_DIAGNOSTIC_LOG, DEFAULT_DIAGNOSTIC_LOG),
+                ): bool,
+            }
+        )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -307,36 +361,11 @@ class TronityOptionsFlow(config_entries.OptionsFlow):
             if not _valid_poll_interval(user_input.get(CONF_POLL_INTERVAL)):
                 return self.async_show_form(
                     step_id="init",
-                    data_schema=vol.Schema(
-                        {
-                            vol.Required(
-                                CONF_POLL_INTERVAL,
-                                default=self.config_entry.options.get(
-                                    CONF_POLL_INTERVAL,
-                                    self.config_entry.data.get(
-                                        CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL
-                                    ),
-                                ),
-                            ): int,
-                        }
+                    data_schema=self.add_suggested_values_to_schema(
+                        self._schema(), user_input
                     ),
                     errors={"base": "invalid_poll_interval"},
                 )
             return self.async_create_entry(title="", data=user_input)
 
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_POLL_INTERVAL,
-                        default=self.config_entry.options.get(
-                            CONF_POLL_INTERVAL,
-                            self.config_entry.data.get(
-                                CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL
-                            ),
-                        ),
-                    ): int,
-                }
-            ),
-        )
+        return self.async_show_form(step_id="init", data_schema=self._schema())

@@ -314,6 +314,66 @@ class TestAuthRetryContract(unittest.TestCase):
 
         self.assertIn("vehicle last_record", str(ctx.exception))
 
+    def _entry(self):
+        return FakeConfigEntry(
+            data={
+                self.integration.CONF_CLIENT_ID: "id",
+                self.integration.CONF_CLIENT_SECRET: "secret",
+                self.integration.CONF_VEHICLE_ID: "vehicle-1",
+            },
+            entry_id="entry-1",
+        )
+
+    def test_rate_limit_honours_retry_after(self) -> None:
+        """HTTP 429 must raise UpdateFailed and push the next poll past Retry-After."""
+        limited = FakeResponse(429)
+        limited.headers["Retry-After"] = "1200"
+        hass = FakeHass(
+            sessions=[
+                FakeSession(post_responses=[FakeResponse(200, {"access_token": "token-1"})]),
+                FakeSession(get_responses=[limited]),
+            ]
+        )
+        with self.assertRaises(self.integration.RateLimited):
+            asyncio.run(self.integration.async_setup_entry(hass, self._entry()))
+
+    def test_rate_limit_backoff_interval(self) -> None:
+        """After a 429 the coordinator interval is at least Retry-After seconds."""
+        limited = FakeResponse(429)
+        limited.headers["Retry-After"] = "1200"
+        payload = {"plugged": True, "timestamp": 1796676510396, "odometer": 1}
+        hass = FakeHass(
+            sessions=[
+                FakeSession(post_responses=[FakeResponse(200, {"access_token": "t"})]),
+                FakeSession(get_responses=[FakeResponse(200, payload)]),
+                # Vehicle data time, read once per new record.
+                FakeSession(get_responses=[FakeResponse(200, {"lastUpdate": 1796670984000})]),
+                FakeSession(get_responses=[limited]),
+                FakeSession(get_responses=[FakeResponse(200, payload)]),
+            ]
+        )
+        entry = self._entry()
+        asyncio.run(self.integration.async_setup_entry(hass, entry))
+        coordinator = hass.data[self.integration.DOMAIN][entry.entry_id][
+            self.integration.CONF_DATA_COORDINATOR
+        ]
+        with self.assertRaises(self.integration.UpdateFailed):
+            asyncio.run(coordinator.update_method())
+        self.assertGreaterEqual(coordinator.update_interval.total_seconds(), 1200)
+        asyncio.run(coordinator.update_method())
+        self.assertLessEqual(coordinator.update_interval.total_seconds(), 60)
+        tracker = hass.data[self.integration.DOMAIN][entry.entry_id][
+            self.integration.CONF_TRACKER
+        ]
+        self.assertIsNotNone(tracker.vehicle_time)
+
+    def test_retry_after_http_date(self) -> None:
+        self.assertIsNone(self.integration._retry_after_seconds(None))
+        self.assertEqual(self.integration._retry_after_seconds("30"), 30.0)
+        self.assertEqual(
+            self.integration._retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

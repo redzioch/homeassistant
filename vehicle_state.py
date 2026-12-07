@@ -1,0 +1,424 @@
+"""Vehicle state detection for the Tronity integration.
+
+Pure Python on purpose: no Home Assistant imports, so it can be unit tested
+on its own.
+
+What the TRONITY ``last_record`` endpoint really delivers (checked for a VW
+ID.4 in December 2026): odometer, range, level, charging, plugged,
+chargerPower, chargeRemainingTime, latitude, longitude, status (always null so
+far), timestamp and lastUpdate. There is no speed, driving, power, ignition,
+ready or gear field, and a new record appears roughly every 180 seconds,
+while parked and while driving.
+
+So the state machine works on what changes between two consecutive records:
+the odometer (whole kilometres) and the GPS position. It can tell a moving car
+from a standing one at the resolution of one record interval, but it cannot
+see the ignition, READY mode or a short stop at a red light. The ``ready``
+state is therefore never reported from this data; the constant exists so a
+future data source can use it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import math
+from statistics import median
+from typing import Any
+
+STATE_PARKED = "parked"
+STATE_READY = "ready"
+STATE_MOVING = "moving"
+STATE_TEMPORARY_STOP = "temporary_stop"
+STATE_STATIONARY = "stationary"
+STATE_UNKNOWN = "unknown"
+STATE_STALE = "stale"
+
+VEHICLE_STATES = [
+    STATE_PARKED,
+    STATE_READY,
+    STATE_MOVING,
+    STATE_TEMPORARY_STOP,
+    STATE_STATIONARY,
+    STATE_UNKNOWN,
+    STATE_STALE,
+]
+
+DEFAULT_MOVE_THRESHOLD_M = 150
+DEFAULT_TRIP_END_TIMEOUT = 600
+DEFAULT_STALE_AFTER = 900
+
+# Bounds for the observed TRONITY record cadence (seconds).
+MIN_CADENCE = 30
+MAX_CADENCE = 1800
+CADENCE_SAMPLES = 12
+
+
+def parse_time(value: Any) -> datetime | None:
+    """Parse an API time value (epoch ms, epoch s or ISO 8601) to aware UTC."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0:
+            return None
+        seconds = value / 1000 if value > 1e11 else value
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            pass
+        else:
+            return parse_time(number)
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def to_float(value: Any) -> float | None:
+    """Return a finite float, or None for missing, null, bool or junk values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def to_bool(value: Any) -> bool | None:
+    """Normalise API booleans; None when the value is missing or unclear."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    return None
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in metres."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+@dataclass
+class TrackerConfig:
+    """Thresholds for the state machine."""
+
+    move_threshold_m: float = DEFAULT_MOVE_THRESHOLD_M
+    trip_end_timeout: float = DEFAULT_TRIP_END_TIMEOUT
+    stale_after: float = DEFAULT_STALE_AFTER
+
+
+@dataclass
+class Snapshot:
+    """The fields of one record that the state machine uses."""
+
+    record_time: datetime | None
+    odometer: float | None
+    latitude: float | None
+    longitude: float | None
+    plugged: bool | None
+
+    @classmethod
+    def from_record(cls, data: dict[str, Any]) -> "Snapshot":
+        record_time = None
+        for key in ("timestamp", "time", "lastUpdate", "createdAt", "updatedAt"):
+            record_time = parse_time(data.get(key))
+            if record_time is not None:
+                break
+        latitude = to_float(data.get("latitude"))
+        longitude = to_float(data.get("longitude"))
+        if latitude is None or longitude is None:
+            latitude = longitude = None
+        elif not (-90 <= latitude <= 90 and -180 <= longitude <= 180) or (
+            latitude == 0 and longitude == 0
+        ):
+            latitude = longitude = None
+        return cls(
+            record_time=record_time,
+            odometer=to_float(data.get("odometer")),
+            latitude=latitude,
+            longitude=longitude,
+            plugged=to_bool(data.get("plugged")),
+        )
+
+    @property
+    def has_position(self) -> bool:
+        return self.latitude is not None and self.longitude is not None
+
+
+@dataclass
+class Interval:
+    """Movement between two consecutive records."""
+
+    seconds: float
+    odometer_delta_km: float | None
+    distance_m: float | None
+    moved: bool | None
+    average_speed_kmh: float | None
+
+
+@dataclass
+class VehicleStateTracker:
+    """Derive a vehicle state from consecutive TRONITY records."""
+
+    config: TrackerConfig = field(default_factory=TrackerConfig)
+
+    snapshot: Snapshot | None = None
+    last_api_update: datetime | None = None
+    last_record_time: datetime | None = None
+    last_interval: Interval | None = None
+    moving: bool | None = None
+    last_movement_time: datetime | None = None
+    still_since: datetime | None = None
+    trip_start_time: datetime | None = None
+    trip_start_odometer: float | None = None
+    state: str = STATE_UNKNOWN
+    data_age: float | None = None
+    vehicle_time: datetime | None = None
+    vehicle_data_age: float | None = None
+    new_record: bool = False
+    record_keys: list[str] = field(default_factory=list)
+    _cadence_deltas: list[float] = field(default_factory=list)
+
+    @property
+    def cadence(self) -> float | None:
+        """Median seconds between new records, once two intervals were seen."""
+        if len(self._cadence_deltas) < 2:
+            return None
+        return min(MAX_CADENCE, max(MIN_CADENCE, median(self._cadence_deltas)))
+
+    @property
+    def trip_active(self) -> bool:
+        return self.trip_start_time is not None
+
+    @property
+    def data_fresh(self) -> bool | None:
+        if self.data_age is None:
+            return None
+        return self.data_age <= self.config.stale_after
+
+    def set_vehicle_time(self, value: Any) -> None:
+        """Store the time of the data the car itself reported, when known."""
+        parsed = parse_time(value)
+        if parsed is not None:
+            self.vehicle_time = parsed
+
+    def update(self, data: dict[str, Any] | None, now: datetime) -> str:
+        """Feed one API response (or None after a failed fetch)."""
+        if data is not None:
+            self.last_api_update = now
+            self.record_keys = sorted(data)
+            self._ingest(Snapshot.from_record(data))
+        else:
+            self.new_record = False
+        self._refresh_age(now)
+        self.state = self._evaluate()
+        return self.state
+
+    def _ingest(self, snap: Snapshot) -> None:
+        previous = self.snapshot
+        record_time = snap.record_time
+        self.new_record = record_time is not None and (
+            self.last_record_time is None or record_time > self.last_record_time
+        )
+        if not self.new_record:
+            # Same record as before (or no usable time): keep the movement verdict,
+            # but take plugged from the latest response.
+            if previous is not None and snap.plugged is not None:
+                previous.plugged = snap.plugged
+            if self.snapshot is None and record_time is None:
+                self.snapshot = snap
+            return
+
+        if self.last_record_time is not None:
+            delta = (record_time - self.last_record_time).total_seconds()
+            self._cadence_deltas.append(delta)
+            del self._cadence_deltas[:-CADENCE_SAMPLES]
+
+        if previous is not None and previous.record_time is not None:
+            self.last_interval = self._interval(previous, snap)
+            self.moving = self.last_interval.moved
+        else:
+            self.last_interval = None
+            self.moving = None
+
+        if self.moving:
+            self.last_movement_time = record_time
+            self.still_since = None
+            if self.trip_start_time is None:
+                self.trip_start_time = previous.record_time if previous else record_time
+                self.trip_start_odometer = previous.odometer if previous else snap.odometer
+        elif self.moving is False:
+            if self.still_since is None:
+                # The car stood still for the whole interval that just ended.
+                self.still_since = previous.record_time if previous else record_time
+        else:
+            # First record, or nothing to compare: assume the car stands since now.
+            if self.still_since is None:
+                self.still_since = record_time
+
+        self.snapshot = snap
+        self.last_record_time = record_time
+
+    def _interval(self, previous: Snapshot, current: Snapshot) -> Interval:
+        seconds = (current.record_time - previous.record_time).total_seconds()
+        odometer_delta = None
+        if previous.odometer is not None and current.odometer is not None:
+            odometer_delta = current.odometer - previous.odometer
+            if odometer_delta < 0:
+                # An odometer never runs backwards: treat as bad data.
+                odometer_delta = None
+        distance = None
+        if previous.has_position and current.has_position:
+            distance = haversine_m(
+                previous.latitude, previous.longitude, current.latitude, current.longitude
+            )
+
+        if odometer_delta is None and distance is None:
+            moved = None
+        else:
+            moved = bool(
+                (odometer_delta is not None and odometer_delta >= 1)
+                or (distance is not None and distance >= self.config.move_threshold_m)
+            )
+
+        speed = None
+        if seconds > 0 and moved is not None:
+            if not moved:
+                speed = 0.0
+            elif distance is not None and distance >= self.config.move_threshold_m:
+                speed = distance / seconds * 3.6
+            elif odometer_delta is not None:
+                speed = odometer_delta * 3600 / seconds
+        return Interval(
+            seconds=seconds,
+            odometer_delta_km=odometer_delta,
+            distance_m=round(distance) if distance is not None else None,
+            moved=moved,
+            average_speed_kmh=round(speed, 1) if speed is not None else None,
+        )
+
+    def _refresh_age(self, now: datetime) -> None:
+        if self.last_record_time is None:
+            self.data_age = None
+        else:
+            self.data_age = max(0.0, (now - self.last_record_time).total_seconds())
+        if self.vehicle_time is None:
+            self.vehicle_data_age = None
+        else:
+            self.vehicle_data_age = max(0.0, (now - self.vehicle_time).total_seconds())
+
+    def _end_trip(self) -> None:
+        self.trip_start_time = None
+        self.trip_start_odometer = None
+
+    def _evaluate(self) -> str:
+        snap = self.snapshot
+        if snap is None or self.last_record_time is None:
+            return STATE_UNKNOWN
+        if self.data_age is not None and self.data_age > self.config.stale_after:
+            return STATE_STALE
+        if self.moving:
+            return STATE_MOVING
+        if snap.plugged:
+            self._end_trip()
+            return STATE_PARKED
+        if self.still_since is None:
+            return STATE_UNKNOWN
+        still_for = (self.last_record_time - self.still_since).total_seconds()
+        if still_for > self.config.trip_end_timeout:
+            self._end_trip()
+            return STATE_PARKED
+        if self.moving is None:
+            # Nothing to compare yet (first record after start).
+            return STATE_UNKNOWN
+        if self.trip_active:
+            return STATE_TEMPORARY_STOP
+        return STATE_STATIONARY
+
+    def next_poll_delay(
+        self,
+        now: datetime,
+        base_interval: float,
+        margin: float = 10,
+        min_delay: float = 15,
+        overdue_retry: float = 30,
+    ) -> float:
+        """Seconds until the next poll, timed for when TRONITY should have a new record.
+
+        Never polls more often than one request per ``min_delay`` and never waits
+        longer than ``base_interval``. When the expected record is late it retries
+        every ``overdue_retry`` seconds for up to two cadences, then falls back to
+        ``base_interval``.
+        """
+        cadence = self.cadence
+        if cadence is None or self.last_record_time is None:
+            return base_interval
+        expected = self.last_record_time + timedelta(seconds=cadence + margin)
+        delay = (expected - now).total_seconds()
+        if delay >= min_delay:
+            return min(delay, base_interval)
+        overdue = -delay
+        if overdue <= 2 * cadence:
+            return min(max(overdue_retry, min_delay), base_interval)
+        return base_interval
+
+    def attributes(self) -> dict[str, Any]:
+        """Extra state attributes for the vehicle state sensor (no positions)."""
+        interval = self.last_interval
+        trip_distance = None
+        if (
+            self.trip_start_odometer is not None
+            and self.snapshot is not None
+            and self.snapshot.odometer is not None
+        ):
+            trip_distance = self.snapshot.odometer - self.trip_start_odometer
+        return {
+            "source": "derived from odometer and position changes between TRONITY records",
+            "moving": self.moving,
+            "trip_active": self.trip_active,
+            "trip_start": self.trip_start_time.isoformat() if self.trip_start_time else None,
+            "trip_distance_km": trip_distance,
+            "last_movement": self.last_movement_time.isoformat()
+            if self.last_movement_time
+            else None,
+            "still_since": self.still_since.isoformat() if self.still_since else None,
+            "interval_seconds": interval.seconds if interval else None,
+            "interval_odometer_delta_km": interval.odometer_delta_km if interval else None,
+            "interval_distance_m": interval.distance_m if interval else None,
+            "record_cadence_seconds": self.cadence,
+            "data_age_seconds": round(self.data_age) if self.data_age is not None else None,
+            "vehicle_data_time": self.vehicle_time.isoformat() if self.vehicle_time else None,
+            "vehicle_data_age_seconds": round(self.vehicle_data_age)
+            if self.vehicle_data_age is not None
+            else None,
+        }

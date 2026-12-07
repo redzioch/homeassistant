@@ -36,7 +36,28 @@
         "step": {
             "init": {
                 "data": {
-                    "poll_interval": "Poll interval (seconds)"
+                    "poll_interval": "Poll interval (seconds)",
+                    "smart_polling": "Time polls to TRONITY record cadence",
+                    "move_threshold_m": "Movement threshold between records (m)",
+                    "trip_end_timeout": "Trip end after standing still (seconds)",
+                    "stale_after": "Data is stale after (seconds)",
+                    "diagnostic_log": "Write diagnostic log (road test, /config/tronity_diag)"
+                }
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "vehicle_state": {
+                "name": "Vehicle state",
+                "state": {
+                    "parked": "Parked",
+                    "ready": "Ready",
+                    "moving": "Moving",
+                    "temporary_stop": "Temporary stop",
+                    "stationary": "Stationary",
+                    "unknown": "Unknown",
+                    "stale": "Stale data"
                 }
             }
         }

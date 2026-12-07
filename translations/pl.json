@@ -1,0 +1,65 @@
+{
+    "config": {
+        "abort": {
+            "already_configured": "Urządzenie jest już skonfigurowane",
+            "unknown": "Nieoczekiwany błąd",
+            "reauth_successful": "Ponowne uwierzytelnienie powiodło się"
+        },
+        "error": {
+            "cannot_connect": "Nie można połączyć",
+            "invalid_auth": "Nieprawidłowe uwierzytelnienie",
+            "invalid_poll_interval": "Interwał odpytywania musi mieć od 60 do 86400 sekund.",
+            "unknown": "Nieoczekiwany błąd"
+        },
+        "step": {
+            "reauth_confirm": {
+                "data": {
+                    "client_id": "Client Id",
+                    "client_secret": "Client Secret",
+                    "vehicle_id": "Vehicle Id"
+                }
+            },
+            "user": {
+                "data": {
+                    "client_id": "Client Id",
+                    "client_secret": "Client Secret",
+                    "vehicle_id": "Vehicle Id",
+                    "poll_interval": "Interwał odpytywania (sekundy)"
+                }
+            }
+        }
+    },
+    "options": {
+        "error": {
+            "invalid_poll_interval": "Interwał odpytywania musi mieć od 60 do 86400 sekund."
+        },
+        "step": {
+            "init": {
+                "data": {
+                    "poll_interval": "Interwał odpytywania (sekundy)",
+                    "smart_polling": "Dopasuj odpytywanie do rytmu rekordów TRONITY",
+                    "move_threshold_m": "Próg ruchu między rekordami (m)",
+                    "trip_end_timeout": "Koniec podróży po postoju (sekundy)",
+                    "stale_after": "Dane nieaktualne po (sekundy)",
+                    "diagnostic_log": "Zapisuj log diagnostyczny (test drogowy, /config/tronity_diag)"
+                }
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "vehicle_state": {
+                "name": "Stan pojazdu",
+                "state": {
+                    "parked": "Zaparkowany",
+                    "ready": "Gotowy",
+                    "moving": "W ruchu",
+                    "temporary_stop": "Chwilowy postój",
+                    "stationary": "Nieruchomy",
+                    "unknown": "Nieznany",
+                    "stale": "Dane nieaktualne"
+                }
+            }
+        }
+    }
+}

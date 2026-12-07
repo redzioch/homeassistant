@@ -36,7 +36,28 @@
         "step": {
             "init": {
                 "data": {
-                    "poll_interval": "Abfrageintervall (Sekunden)"
+                    "poll_interval": "Abfrageintervall (Sekunden)",
+                    "smart_polling": "Abfragen am TRONITY-Datentakt ausrichten",
+                    "move_threshold_m": "Bewegungsschwelle zwischen Datensätzen (m)",
+                    "trip_end_timeout": "Fahrtende nach Stillstand (Sekunden)",
+                    "stale_after": "Daten veraltet nach (Sekunden)",
+                    "diagnostic_log": "Diagnoseprotokoll schreiben (/config/tronity_diag)"
+                }
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "vehicle_state": {
+                "name": "Vehicle state",
+                "state": {
+                    "parked": "Geparkt",
+                    "ready": "Bereit",
+                    "moving": "In Fahrt",
+                    "temporary_stop": "Kurzer Halt",
+                    "stationary": "Stillstand",
+                    "unknown": "Unbekannt",
+                    "stale": "Veraltete Daten"
                 }
             }
         }

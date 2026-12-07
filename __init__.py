@@ -5,8 +5,10 @@ from cachetools import TTLCache
 from typing import Any
 import aiohttp
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import logging
+import os
 
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -33,6 +35,26 @@ from .const import (
     CONF_AUTH_URL,
     CONF_DATA_COORDINATOR,
     CONF_VEHICLES_URL,
+    CONF_VEHICLE_CHARGE_URL,
+    CONF_SMART_POLLING,
+    CONF_MOVE_THRESHOLD,
+    CONF_TRIP_END_TIMEOUT,
+    CONF_STALE_AFTER,
+    CONF_DIAGNOSTIC_LOG,
+    CONF_TRACKER,
+    DEFAULT_SMART_POLLING,
+    DEFAULT_DIAGNOSTIC_LOG,
+    MAX_BACKOFF,
+    DIAGNOSTIC_LOG_DIR,
+    DIAGNOSTIC_LOG_MAX_BYTES,
+)
+from .vehicle_state import (
+    DEFAULT_MOVE_THRESHOLD_M,
+    DEFAULT_STALE_AFTER,
+    DEFAULT_TRIP_END_TIMEOUT,
+    TrackerConfig,
+    VehicleStateTracker,
+    to_float,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +70,58 @@ token_cache = TTLCache(maxsize=32, ttl=300)
 
 class AuthFailedDuringFetch(UpdateFailed):
     """Raised when vehicle data fetch fails due to invalid authentication."""
+
+
+class RateLimited(UpdateFailed):
+    """Raised when TRONITY answers HTTP 429."""
+
+    def __init__(self, message: str, retry_after: float | None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta seconds or HTTP date)."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+def _entry_option(entry: ConfigEntry, key: str, default: Any) -> Any:
+    """Read an option, falling back to entry data and then to the default."""
+    options = getattr(entry, "options", None) or {}
+    if key in options:
+        return options[key]
+    return entry.data.get(key, default)
+
+
+def _number_option(entry: ConfigEntry, key: str, default: float, low: float, high: float) -> float:
+    value = to_float(_entry_option(entry, key, default))
+    if value is None:
+        value = default
+    return max(low, min(high, value))
+
+
+def _write_diagnostic_line(path: str, line: str) -> None:
+    """Append one JSON line, rotating the file once it grows too large."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        if os.path.getsize(path) > DIAGNOSTIC_LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except FileNotFoundError:
+        pass
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
 
 
 async def _safe_json_response(response: aiohttp.ClientResponse, context: str) -> dict[str, Any]:
@@ -89,6 +163,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except (TypeError, ValueError):
         poll_interval = DEFAULT_POLL_INTERVAL
     poll_interval = max(MIN_POLL_INTERVAL, min(MAX_POLL_INTERVAL, poll_interval))
+    base_interval = timedelta(seconds=poll_interval)
+    smart_polling = bool(_entry_option(entry, CONF_SMART_POLLING, DEFAULT_SMART_POLLING))
+    diagnostic_log = bool(_entry_option(entry, CONF_DIAGNOSTIC_LOG, DEFAULT_DIAGNOSTIC_LOG))
+    tracker = VehicleStateTracker(
+        TrackerConfig(
+            move_threshold_m=_number_option(
+                entry, CONF_MOVE_THRESHOLD, DEFAULT_MOVE_THRESHOLD_M, 20, 5000
+            ),
+            trip_end_timeout=_number_option(
+                entry, CONF_TRIP_END_TIMEOUT, DEFAULT_TRIP_END_TIMEOUT, 60, 7200
+            ),
+            stale_after=_number_option(
+                entry, CONF_STALE_AFTER, DEFAULT_STALE_AFTER, 120, 86400
+            ),
+        )
+    )
+    failures = 0
+    vehicle_time_supported = True
+    last_vehicle_time_record = None
+    diagnostic_path = None
+    if diagnostic_log:
+        config_dir = getattr(getattr(hass, "config", None), "config_dir", None) or "/config"
+        diagnostic_path = os.path.join(
+            config_dir, DIAGNOSTIC_LOG_DIR, f"{entry.entry_id}.jsonl"
+        )
 
     async def get_bearer_token(client_id: str, client_secret: str) -> str:
         """Get bearer token for authentication."""
@@ -111,6 +210,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise ConfigEntryAuthFailed(
                         "Authentication failed with provided credentials"
                     )
+                if response.status == 429:
+                    raise RateLimited(
+                        "Rate limited by authentication API",
+                        _retry_after_seconds(response.headers.get("Retry-After")),
+                    )
                 if response.status not in (200, 201):
                     raise UpdateFailed(f"Failed to authenticate: {response.status}")
                 response_json = await _safe_json_response(response, "authentication")
@@ -124,7 +228,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise UpdateFailed("Error while communicating with authentication API") from exc
 
-    async def async_update_data():
+    async def async_fetch_data():
         """Fetch data from Tronity API."""
         async def fetch_last_record(token: str) -> dict[str, Any]:
             headers = {"Authorization": f"Bearer {token}"}
@@ -132,21 +236,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             async with session.get(
                 vehicle_url + vehicle_id + "/last_record",
                 headers=headers,
+                timeout=20,
             ) as response:
                 if response.status in (401, 403):
                     raise AuthFailedDuringFetch(
                         "Authentication failed while fetching vehicle data"
+                    )
+                if response.status == 429:
+                    raise RateLimited(
+                        "Rate limited while fetching vehicle data",
+                        _retry_after_seconds(response.headers.get("Retry-After")),
                     )
                 if response.status >= 400:
                     raise UpdateFailed(f"Failed to fetch vehicle data: {response.status}")
 
                 data = await _safe_json_response(response, "vehicle last_record")
                 _LOGGER.debug(
-                    "Tronity update vehicle=%s raw values: charging=%r plugged=%r timestamp=%r",
-                    vehicle_id,
+                    "Tronity update %s: keys=%s charging=%r plugged=%r odometer=%r "
+                    "timestamp=%r lastUpdate=%r",
+                    entry.title,
+                    sorted(data),
                     data.get("charging"),
                     data.get("plugged"),
-                    data.get("time") or data.get("timestamp") or data.get("createdAt"),
+                    data.get("odometer"),
+                    data.get("timestamp") or data.get("time") or data.get("createdAt"),
+                    data.get("lastUpdate"),
                 )
                 return data
 
@@ -170,16 +284,138 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except aiohttp.ClientError as exc:
             raise UpdateFailed("Error while communicating with vehicle API") from exc
 
+    async def async_log_diagnostics(data: dict[str, Any] | None, now: datetime, error: str | None) -> None:
+        """Write one redacted line per refresh for road tests (no VIN, token or position)."""
+        if diagnostic_path is None:
+            return
+        interval = tracker.last_interval
+        record = {
+            "fetched": now.isoformat(),
+            "error": error,
+            "new_record": tracker.new_record,
+            "record_time": tracker.last_record_time.isoformat()
+            if tracker.last_record_time
+            else None,
+            "data_age_s": round(tracker.data_age, 1) if tracker.data_age is not None else None,
+            "state": tracker.state,
+            "moving": tracker.moving,
+            "interval_s": interval.seconds if interval else None,
+            "odometer_delta_km": interval.odometer_delta_km if interval else None,
+            "moved_m": interval.distance_m if interval else None,
+            "avg_speed_kmh": interval.average_speed_kmh if interval else None,
+            "cadence_s": tracker.cadence,
+            "vehicle_time": tracker.vehicle_time.isoformat()
+            if tracker.vehicle_time
+            else None,
+            "vehicle_data_age_s": round(tracker.vehicle_data_age)
+            if tracker.vehicle_data_age is not None
+            else None,
+            "next_poll_s": coordinator.update_interval.total_seconds()
+            if coordinator.update_interval
+            else None,
+        }
+        if data is not None:
+            record["keys"] = sorted(data)
+            for key in ("odometer", "range", "level", "charging", "plugged",
+                        "chargerPower", "chargeRemainingTime", "status",
+                        "timestamp", "lastUpdate"):
+                record[key] = data.get(key)
+            record["position"] = (
+                "present" if data.get("latitude") is not None else "missing"
+            )
+        try:
+            await hass.async_add_executor_job(
+                _write_diagnostic_line, diagnostic_path, json.dumps(record, default=str)
+            )
+        except OSError as err:
+            _LOGGER.warning("Tronity diagnostic log write failed: %s", err)
+
+    async def async_fetch_vehicle_time(record_stamp: Any) -> None:
+        """Read the car-side data time once per new TRONITY record.
+
+        last_record.timestamp only tells when TRONITY last asked the car; the
+        lastUpdate of the charge endpoint tells how old the car's own data is.
+        Best effort: errors never fail the main update, and the call is switched
+        off for this session after 403/404.
+        """
+        nonlocal vehicle_time_supported, last_vehicle_time_record
+        if not vehicle_time_supported or record_stamp is None:
+            return
+        if record_stamp == last_vehicle_time_record:
+            return
+        last_vehicle_time_record = record_stamp
+        try:
+            token = await get_bearer_token(client_id, client_secret)
+            session = async_get_clientsession(hass)
+            async with session.get(
+                CONF_VEHICLE_CHARGE_URL.format(vehicle_id=vehicle_id),
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=20,
+            ) as response:
+                if response.status in (403, 404):
+                    vehicle_time_supported = False
+                    _LOGGER.info(
+                        "Tronity charge endpoint not available (HTTP %s), "
+                        "vehicle data time disabled",
+                        response.status,
+                    )
+                    return
+                if response.status >= 400:
+                    return
+                payload = await _safe_json_response(response, "vehicle charge")
+            tracker.set_vehicle_time(payload.get("lastUpdate"))
+        except Exception as err:  # noqa: BLE001 - optional data, never fatal
+            _LOGGER.debug("Tronity vehicle data time not read: %s", err)
+
+    async def async_update_data():
+        """Fetch data, update the state tracker and schedule the next poll."""
+        nonlocal failures
+        try:
+            data = await async_fetch_data()
+        except ConfigEntryAuthFailed:
+            raise
+        except UpdateFailed as err:
+            failures += 1
+            now = datetime.now(timezone.utc)
+            # Exponential backoff 1x, 2x, 4x ... of the poll interval, capped at
+            # MAX_BACKOFF; a Retry-After from a 429 always wins (up to one day).
+            delay = max(poll_interval, min(MAX_BACKOFF, poll_interval * 2 ** min(failures - 1, 10)))
+            if isinstance(err, RateLimited) and err.retry_after is not None:
+                delay = max(delay, min(err.retry_after, MAX_POLL_INTERVAL))
+            coordinator.update_interval = timedelta(seconds=delay)
+            tracker.update(None, now)
+            _LOGGER.debug(
+                "Tronity update failed (%s, attempt %s), next try in %ss",
+                err, failures, round(delay),
+            )
+            await async_log_diagnostics(None, now, str(err))
+            raise
+
+        failures = 0
+        await async_fetch_vehicle_time(data.get("timestamp"))
+        now = datetime.now(timezone.utc)
+        tracker.update(data, now)
+        if smart_polling:
+            delay = tracker.next_poll_delay(now, poll_interval)
+            coordinator.update_interval = timedelta(seconds=delay)
+        else:
+            coordinator.update_interval = base_interval
+        await async_log_diagnostics(data, now, None)
+        return data
+
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
         name=DOMAIN,
         update_method=async_update_data,
-        update_interval=timedelta(seconds=poll_interval),
+        update_interval=base_interval,
     )
 
     hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = {CONF_DATA_COORDINATOR: coordinator}
+    hass.data[DOMAIN][entry.entry_id] = {
+        CONF_DATA_COORDINATOR: coordinator,
+        CONF_TRACKER: tracker,
+    }
 
     await coordinator.async_config_entry_first_refresh()
 
