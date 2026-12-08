@@ -635,3 +635,103 @@ class TestTripSummary(unittest.TestCase):
         self.replay(tracker, [("06:30:30", 80160, 75, 262, True, False)])
         self.assertEqual(tracker.trips_ended, before)
         self.assertEqual(tracker.state, vs.STATE_PARKED)
+
+
+class TestEveningTrips(unittest.TestCase):
+    """Real records of the evening of 2026-12-08, recorded live by the deployed
+    integration: 6 km, ten minutes parked, then 24 km with one stop."""
+
+    at = staticmethod(TestTripSummary.at)
+    make = TestTripSummary.make
+    replay = TestTripSummary.replay
+
+    EVENING = [
+        # time (UTC), odometer, level, range, position present, plugged
+        ("17:36:32", 80187, 66, 219, True, False),
+        ("17:39:33", 80187, 66, 219, True, False),
+        ("17:42:26", 80187, 64, 219, False, False),
+        ("17:45:31", 80189, 63, 218, False, False),
+        ("17:48:46", 80190, 62, 214, False, False),
+        ("17:51:26", 80192, 62, 209, False, False),
+        ("17:54:26", 80193, 61, 208, False, False),
+        ("17:57:24", 80193, 61, 205, True, False),
+        ("18:00:34", 80193, 61, 205, True, False),
+        ("18:03:31", 80193, 61, 205, True, False),
+        ("18:06:27", 80193, 61, 205, True, False),
+        ("18:09:29", 80193, 61, 205, True, False),
+        ("18:12:32", 80193, 61, 205, True, False),
+        ("18:15:29", 80194, 61, 207, False, False),
+        ("18:18:27", 80195, 61, 207, False, False),
+        ("18:21:30", 80198, 59, 203, False, False),
+        ("18:24:30", 80200, 58, 198, False, False),
+        ("18:27:27", 80203, 57, 191, False, False),
+        ("18:30:26", 80204, 57, 191, False, False),
+        ("18:33:26", 80206, 56, 187, False, False),
+        ("18:36:25", 80208, 56, 187, False, False),
+        ("18:39:26", 80211, 55, 185, False, False),
+        ("18:42:30", 80213, 54, 180, False, False),
+        ("18:45:25", 80214, 54, 180, False, False),
+        ("18:48:30", 80217, 53, 177, False, False),
+        ("18:51:30", 80217, 53, 173, False, False),
+        ("18:54:30", 80218, 53, 170, True, False),
+        ("18:57:26", 80218, 53, 170, True, False),
+    ]
+
+    def replay_states(self, tracker, records):
+        ended, states = [], []
+        for row in records:
+            ended += self.replay(tracker, [row])
+            states.append(tracker.state)
+        return ended, states
+
+    def check_evening(self, tracker, check_states=True):
+        ended, states = self.replay_states(tracker, self.EVENING)
+        self.assertEqual(len(ended), 2)
+        first, second = ended
+        self.assertEqual(first["start"], self.at("17:42:26").isoformat())
+        self.assertEqual(first["end"], self.at("17:54:26").isoformat())
+        self.assertEqual(first["distance_km"], 6)
+        self.assertEqual(first["duration_minutes"], 12.0)
+        self.assertEqual(first["driving_minutes"], 12.0)
+        self.assertEqual(first["stops"], 0)
+        self.assertEqual(first["average_speed_kmh"], 30.0)
+        self.assertEqual(first["level_used_percent"], 3)
+        self.assertEqual(first["range_used_km"], 14)
+        # +1 km while parked-to-on at 18:15 is not yet movement: the trip
+        # starts there because the next interval moves.
+        self.assertEqual(second["start"], self.at("18:15:29").isoformat())
+        self.assertEqual(second["end"], self.at("18:54:30").isoformat())
+        self.assertEqual(second["distance_km"], 24)
+        self.assertEqual(second["start_odometer_km"], 80194)
+        self.assertEqual(second["end_odometer_km"], 80218)
+        self.assertEqual(second["duration_minutes"], 39.0)
+        self.assertEqual(second["driving_minutes"], 36.0)
+        self.assertEqual(second["stops"], 1)  # 18:48-18:51, then +1 km into the spot
+        self.assertEqual(second["average_speed_kmh"], 40.0)
+        self.assertEqual(second["level_used_percent"], 8)
+        self.assertEqual(second["level_per_100km_percent"], 33.3)
+        self.assertEqual(second["range_used_km"], 37)
+        self.assertFalse(tracker.trip_active)
+        if not check_states:
+            return
+        self.assertEqual(states[1], vs.STATE_PARKED)       # 17:39
+        self.assertEqual(states[6], vs.STATE_MOVING)       # 17:54
+        self.assertEqual(states[7], vs.STATE_PARKED)       # 17:57
+        self.assertEqual(states[13], vs.STATE_READY)       # 18:15
+        self.assertEqual(states[14], vs.STATE_MOVING)      # 18:18
+        self.assertEqual(states[25], vs.STATE_TEMPORARY_STOP)  # 18:51
+        self.assertEqual(states[26], vs.STATE_PARKED)      # 18:54
+        self.assertFalse(tracker.trip_active)
+
+    def test_evening_trips_after_learned_signal(self):
+        # As deployed: the VW position signal was learned in the morning.
+        tracker = vs.VehicleStateTracker()
+        tracker.position_hides_when_on = True
+        self.check_evening(tracker)
+
+    def test_evening_trips_from_scratch(self):
+        # Fresh install: the signal is learned during the first trip, the
+        # trips come out the same (states before that are only stationary).
+        tracker = vs.VehicleStateTracker()
+        self.check_evening(tracker, check_states=False)
+        self.assertTrue(tracker.position_hides_when_on)
