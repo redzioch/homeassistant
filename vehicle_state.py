@@ -472,9 +472,13 @@ class VehicleStateTracker:
         else:
             # The odometer counts whole kilometres, so +1 can mean 50 m of rolling
             # across a kilometre mark. +1 only counts as movement while a trip is
-            # already moving; +2 or more always does (over 1 km travelled).
+            # already moving, or while the car was switched on for the whole
+            # interval (position hidden, VW); +2 or more always does (over 1 km
+            # travelled).
+            car_was_on = self.position_hides_when_on and not previous.has_position
             odometer_moved = odometer_delta is not None and (
-                odometer_delta >= 2 or (odometer_delta >= 1 and self.moving is True)
+                odometer_delta >= 2
+                or (odometer_delta >= 1 and (self.moving is True or car_was_on))
             )
             position_moved = (
                 distance is not None and distance >= self.config.move_threshold_m

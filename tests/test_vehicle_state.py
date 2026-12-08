@@ -592,3 +592,46 @@ class TestTripSummary(unittest.TestCase):
         self.assertEqual(fresh.trips_ended, 0)  # restored, not a new trip: no event
         self.assertFalse(fresh.restore_last_trip(ended[0]))  # only once
         self.assertFalse(vs.VehicleStateTracker().restore_last_trip({"distance_km": 3}))
+
+    def test_short_trip_with_single_kilometres_while_on(self):
+        # Real records 07:48-08:00: switched on, +1 km, +1 km and parked again.
+        tracker = vs.VehicleStateTracker()
+        self.replay(tracker, self.RECORDS)
+        ended = self.replay(tracker, [
+            ("07:30:25", 80179, 69, 245, False, False),
+            ("07:33:25", 80181, 69, 245, False, False),
+            ("07:36:29", 80182, 68, 245, False, False),
+            ("07:39:30", 80183, 68, 245, False, False),
+            ("07:42:32", 80183, 68, 245, False, False),
+            ("07:45:26", 80185, 67, 245, False, False),
+            ("07:48:26", 80185, 67, 245, True, False),
+        ])
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["distance_km"], 26)
+        self.assertEqual(ended[0]["stops"], 1)
+        states = []
+        ended = []
+        for row in [
+            ("07:51:26", 80185, 67, 245, True, False),
+            ("07:54:26", 80185, 67, 245, False, False),
+            ("07:57:25", 80186, 67, 245, False, False),
+            ("08:00:32", 80187, 66, 244, True, False),
+        ]:
+            ended += self.replay(tracker, [row])
+            states.append(tracker.state)
+        self.assertEqual(states, [vs.STATE_PARKED, vs.STATE_READY, vs.STATE_MOVING, vs.STATE_PARKED])
+        self.assertEqual(len(ended), 1)
+        trip = ended[0]
+        self.assertEqual(trip["start"], self.at("07:54:26").isoformat())
+        self.assertEqual(trip["end"], self.at("08:00:32").isoformat())
+        self.assertEqual(trip["distance_km"], 2)
+        self.assertEqual(trip["level_used_percent"], 1)
+
+    def test_single_kilometre_while_parked_is_not_a_trip(self):
+        # Position present on both records (car off): +1 stays a rounding artefact.
+        tracker = vs.VehicleStateTracker()
+        self.replay(tracker, self.RECORDS[:11])
+        before = tracker.trips_ended
+        self.replay(tracker, [("06:30:30", 80160, 75, 262, True, False)])
+        self.assertEqual(tracker.trips_ended, before)
+        self.assertEqual(tracker.state, vs.STATE_PARKED)

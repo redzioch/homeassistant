@@ -93,7 +93,9 @@ TRONITY does not offer its trip history through the API (`/trips` answers 404), 
 integration records trips itself. A trip starts with the first record that shows
 movement (its start is the record before) and ends when the car is parked: position
 back (VW), plugged in, or no movement for the trip end timeout. Times are accurate to
-one record interval, and a trip shorter than one interval may be missed.
+one record interval, and a trip shorter than one interval may be missed. With the VW
+position signal a single kilometre on the odometer while the car is on already counts,
+so short trips of one or two kilometres are recorded too.
 
 The `last_trip` sensor shows the distance; its attributes, which are also the data of
 the `tronity_trip_ended` event fired when a trip ends, are:
