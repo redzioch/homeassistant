@@ -19,7 +19,7 @@ from homeassistant.helpers.typing import StateType
 
 from . import TronityEntity
 from .const import DOMAIN, CONF_DATA_COORDINATOR, CONF_TRACKER
-from .vehicle_state import VEHICLE_STATES, VehicleStateTracker
+from .vehicle_state import TRIP_KEYS, VEHICLE_STATES, VehicleStateTracker, to_float
 
 
 SENSOR_ENTITIES = [
@@ -134,6 +134,20 @@ DERIVED_SENSOR_ENTITIES = [
         },
     ),
     TronityDerivedSensorDescription(
+        key="last_trip",
+        icon="mdi:map-marker-path",
+        device_class=SensorDeviceClass.DISTANCE,
+        native_unit_of_measurement="km",
+        suggested_display_precision=0,
+        value_fn=lambda tracker: tracker.last_trip.get("distance_km")
+        if tracker.last_trip
+        else None,
+        attrs_fn=lambda tracker: {
+            **(tracker.last_trip or {}),
+            "source": "trip derived from TRONITY records, times accurate to one record interval",
+        },
+    ),
+    TronityDerivedSensorDescription(
         key="last_record_timestamp",
         icon="mdi:clock-check-outline",
         device_class=SensorDeviceClass.TIMESTAMP,
@@ -195,10 +209,8 @@ async def async_setup_entry(
     tracker = hass.data[DOMAIN][config_entry.entry_id].get(CONF_TRACKER)
     if tracker is not None:
         for description in DERIVED_SENSOR_ENTITIES:
-            entity_class = (
-                TronityVehicleStateSensorEntity
-                if description.key == "vehicle_state"
-                else TronityDerivedSensorEntity
+            entity_class = RESTORING_SENSOR_CLASSES.get(
+                description.key, TronityDerivedSensorEntity
             )
             entities.append(entity_class(coordinator, description, config_entry, tracker))
 
@@ -295,3 +307,24 @@ class TronityVehicleStateSensorEntity(TronityDerivedSensorEntity, RestoreEntity)
         last_state = await self.async_get_last_state()
         if last_state is not None and self._tracker.restore(dict(last_state.attributes)):
             self.async_write_ha_state()
+
+
+class TronityLastTripSensorEntity(TronityDerivedSensorEntity, RestoreEntity):
+    """Last finished trip; keeps the summary across Home Assistant restarts."""
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is None:
+            return
+        attributes = {key: last_state.attributes.get(key) for key in TRIP_KEYS}
+        if attributes.get("distance_km") is None:
+            attributes["distance_km"] = to_float(last_state.state)
+        if self._tracker.restore_last_trip(attributes):
+            self.async_write_ha_state()
+
+
+RESTORING_SENSOR_CLASSES = {
+    "vehicle_state": TronityVehicleStateSensorEntity,
+    "last_trip": TronityLastTripSensorEntity,
+}

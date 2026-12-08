@@ -409,3 +409,186 @@ class TestPolling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTripSummary(unittest.TestCase):
+    """Trips from the real VW ID.4 records of 2026-12-08 (odometer, level, range,
+    position presence and plugged from the diagnostic log; coordinates synthetic)."""
+
+    START = datetime(2026, 12, 8, 5, 30, 25, tzinfo=timezone.utc)
+    RECORDS = [
+        # time (UTC), odometer, level, range, position present, plugged
+        ("05:30:25", 80151, 80, 289, True, True),
+        ("05:33:26", 80151, 80, 289, True, True),
+        ("06:03:32", 80151, 80, 285, True, True),
+        ("06:06:31", 80151, 80, 281, False, False),
+        ("06:09:30", 80151, 78, 279, False, False),
+        ("06:12:29", 80154, 78, 274, False, False),
+        ("06:15:30", 80155, 77, 273, False, False),
+        ("06:18:30", 80155, 77, 269, True, False),
+        ("06:21:29", 80155, 77, 273, False, False),
+        ("06:24:29", 80157, 76, 269, False, False),
+        ("06:27:30", 80159, 75, 262, True, False),
+        ("06:30:30", 80159, 75, 262, True, False),
+        ("06:48:30", 80159, 75, 262, True, False),
+        ("06:51:30", 80159, 75, 275, False, False),
+        ("06:54:30", 80161, 75, 270, False, False),
+        ("06:57:29", 80162, 74, 269, False, False),
+        ("07:00:29", 80163, 74, 269, False, False),
+        ("07:03:26", 80164, 74, 255, False, False),
+        ("07:06:30", 80165, 73, 254, False, False),
+        ("07:09:31", 80167, 72, 252, False, False),
+        ("07:12:31", 80169, 72, 252, False, False),
+        ("07:15:30", 80171, 71, 248, False, False),
+        ("07:18:27", 80172, 71, 248, False, False),
+        ("07:21:26", 80174, 71, 248, False, False),
+        ("07:24:31", 80176, 70, 246, False, False),
+        ("07:27:31", 80177, 70, 246, False, False),
+    ]
+
+    @staticmethod
+    def at(clock):
+        h, m, s = (int(x) for x in clock.split(":"))
+        return datetime(2026, 12, 8, h, m, s, tzinfo=timezone.utc)
+
+    def make(self, clock, odometer, level, range_km, has_pos, plugged):
+        when = self.at(clock)
+        return {
+            "odometer": odometer,
+            "range": range_km,
+            "level": level,
+            "charging": "Disconnected",
+            "plugged": plugged,
+            "latitude": LAT if has_pos else None,
+            "longitude": LON if has_pos else None,
+            "status": None,
+            "timestamp": ms(when),
+            "lastUpdate": ms(when),
+        }
+
+    def replay(self, tracker, records):
+        ended = []
+        for row in records:
+            before = tracker.trips_ended
+            when = self.at(row[0])
+            tracker.update(self.make(*row), when + timedelta(seconds=80))
+            if tracker.trips_ended != before:
+                ended.append(dict(tracker.last_trip))
+        return ended
+
+    def test_morning_trips(self):
+        tracker = vs.VehicleStateTracker()
+        ended = self.replay(tracker, self.RECORDS)
+        self.assertEqual(len(ended), 2)
+        first, second = ended
+        # Switched off at 06:18 (position back): first trip ends.
+        self.assertEqual(first["start"], self.at("06:09:30").isoformat())
+        self.assertEqual(first["end"], self.at("06:15:30").isoformat())
+        self.assertEqual(first["distance_km"], 4)
+        self.assertEqual(first["level_used_percent"], 1)
+        self.assertEqual(first["range_used_km"], 10)
+        self.assertEqual(first["stops"], 0)
+        self.assertEqual(first["driving_minutes"], 6.0)
+        self.assertAlmostEqual(first["average_speed_kmh"], 40.0, delta=0.5)
+        # Started again at 06:21, back parked in the 06:27 record.
+        self.assertEqual(second["start"], self.at("06:21:29").isoformat())
+        self.assertEqual(second["end"], self.at("06:27:30").isoformat())
+        self.assertEqual(second["distance_km"], 4)
+        self.assertEqual(second["start_level_percent"], 77)
+        self.assertEqual(second["end_level_percent"], 75)
+        self.assertEqual(second["level_per_100km_percent"], 50.0)
+        # The third trip is still running at 07:27.
+        self.assertTrue(tracker.trip_active)
+        self.assertEqual(tracker.trip_start_time, self.at("06:51:30"))
+        self.assertEqual(tracker.trip_start_level, 75)
+        self.assertEqual(tracker.state, vs.STATE_MOVING)
+
+    def test_third_trip_ends_when_parked(self):
+        tracker = vs.VehicleStateTracker()
+        self.replay(tracker, self.RECORDS)
+        ended = self.replay(tracker, [
+            ("07:30:31", 80178, 70, 245, False, False),
+            ("07:33:30", 80178, 70, 245, True, False),
+        ])
+        self.assertEqual(len(ended), 1)
+        trip = ended[0]
+        self.assertEqual(trip["distance_km"], 19)
+        self.assertEqual(trip["start_odometer_km"], 80159)
+        self.assertEqual(trip["end_odometer_km"], 80178)
+        # +1 km while already moving still counts: the last movement is 07:30.
+        self.assertEqual(trip["end"], self.at("07:30:31").isoformat())
+        self.assertEqual(trip["level_used_percent"], 5)
+        self.assertEqual(trip["duration_minutes"], 39.0)
+        self.assertEqual(trip["stops"], 0)
+        self.assertEqual(tracker.state, vs.STATE_PARKED)
+        self.assertFalse(tracker.trip_active)
+
+    def test_stop_counted_when_trip_goes_on(self):
+        tracker = vs.VehicleStateTracker()
+        rows = [
+            ("08:00:00", 1000, 60, 200, True, False),
+            ("08:03:00", 1000, 60, 200, False, False),
+            ("08:06:00", 1003, 59, 196, False, False),  # learns, trip starts 08:03
+            ("08:09:00", 1003, 59, 196, False, False),  # red light, still on
+            ("08:12:00", 1006, 58, 192, False, False),  # goes on: one stop
+            ("08:15:00", 1006, 58, 192, True, False),   # parked
+        ]
+        ended = self.replay(tracker, rows)
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["stops"], 1)
+        self.assertEqual(ended[0]["distance_km"], 6)
+        self.assertEqual(ended[0]["duration_minutes"], 9.0)
+        self.assertEqual(ended[0]["driving_minutes"], 6.0)
+        self.assertEqual(ended[0]["average_speed_kmh"], 60.0)
+
+    def test_trip_ends_by_timeout_without_position_signal(self):
+        tracker = vs.VehicleStateTracker()
+        rows = [("09:00:00", 500, 50, 150, False, False),
+                ("09:03:00", 503, 49, 146, False, False),
+                ("09:06:00", 505, 48, 143, False, False)]
+        rows += [(f"09:{m:02d}:00", 505, 48, 143, False, False) for m in range(9, 25, 3)]
+        ended = self.replay(tracker, rows)
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["end"], self.at("09:06:00").isoformat())
+        self.assertEqual(ended[0]["distance_km"], 5)
+
+    def test_plugged_after_trip_ends_it(self):
+        tracker = vs.VehicleStateTracker()
+        rows = [("10:00:00", 700, 40, 120, False, False),
+                ("10:03:00", 703, 39, 116, False, False),
+                ("10:06:00", 703, 39, 116, False, True)]
+        ended = self.replay(tracker, rows)
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(tracker.state, vs.STATE_PARKED)
+
+    def test_no_trip_without_movement(self):
+        tracker = vs.VehicleStateTracker()
+        ended = self.replay(tracker, self.RECORDS[:5])
+        self.assertEqual(ended, [])
+        self.assertIsNone(tracker.last_trip)
+
+    def test_open_trip_details_survive_restart(self):
+        tracker = vs.VehicleStateTracker()
+        self.replay(tracker, self.RECORDS)
+        saved = tracker.attributes()
+        fresh = vs.VehicleStateTracker()
+        fresh.update(self.make("07:30:31", 80178, 70, 245, False, False),
+                     self.at("07:30:31") + timedelta(seconds=80))
+        fresh.restore(saved)
+        self.assertTrue(fresh.trip_active)
+        self.assertEqual(fresh.trip_start_level, 75)
+        self.assertEqual(fresh.trip_start_odometer, 80159)
+        self.assertGreater(fresh.trip_driving_seconds, 0)
+        ended = self.replay(fresh, [("07:33:30", 80178, 70, 245, True, False)])
+        self.assertEqual(ended[0]["distance_km"], 19)
+        self.assertEqual(ended[0]["start"], self.at("06:51:30").isoformat())
+
+    def test_last_trip_restore(self):
+        tracker = vs.VehicleStateTracker()
+        ended = self.replay(tracker, self.RECORDS[:11])
+        fresh = vs.VehicleStateTracker()
+        self.assertTrue(fresh.restore_last_trip(ended[-1]))
+        self.assertEqual(fresh.last_trip["distance_km"], 4)
+        self.assertEqual(fresh.trips_ended, 0)  # restored, not a new trip: no event
+        self.assertFalse(fresh.restore_last_trip(ended[0]))  # only once
+        self.assertFalse(vs.VehicleStateTracker().restore_last_trip({"distance_km": 3}))

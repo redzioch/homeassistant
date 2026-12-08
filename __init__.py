@@ -44,6 +44,7 @@ from .const import (
     CONF_DIAGNOSTIC_LOG,
     CONF_VEHICLE_TIME,
     CONF_TRACKER,
+    EVENT_TRIP_ENDED,
     DEFAULT_SMART_POLLING,
     DEFAULT_DIAGNOSTIC_LOG,
     DEFAULT_VEHICLE_TIME,
@@ -183,6 +184,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
     failures = 0
+    trips_reported = 0
     vehicle_time_supported = bool(
         _entry_option(entry, CONF_VEHICLE_TIME, DEFAULT_VEHICLE_TIME)
     )
@@ -312,6 +314,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "cadence_s": tracker.cadence,
             "publish_lag_s": round(tracker.publish_lag),
             "vehicle_on": tracker.vehicle_on,
+            "trips_ended": tracker.trips_ended,
             "vehicle_time": tracker.vehicle_time.isoformat()
             if tracker.vehicle_time
             else None,
@@ -389,6 +392,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception as err:  # noqa: BLE001 - optional data, never fatal
             _LOGGER.debug("Tronity vehicle data time not read: %s", err)
 
+    def async_report_trip() -> None:
+        """Fire EVENT_TRIP_ENDED once for every trip the tracker closed."""
+        nonlocal trips_reported
+        if tracker.trips_ended == trips_reported or tracker.last_trip is None:
+            return
+        trips_reported = tracker.trips_ended
+        hass.bus.async_fire(
+            EVENT_TRIP_ENDED,
+            {
+                "config_entry_id": entry.entry_id,
+                "vehicle": entry.title,
+                **tracker.last_trip,
+            },
+        )
+
     async def async_update_data():
         """Fetch data, update the state tracker and schedule the next poll."""
         nonlocal failures
@@ -417,6 +435,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_fetch_vehicle_time(data.get("timestamp"))
         now = datetime.now(timezone.utc)
         tracker.update(data, now)
+        async_report_trip()
         if smart_polling:
             delay = tracker.next_poll_delay(now, poll_interval)
             coordinator.update_interval = timedelta(seconds=delay)

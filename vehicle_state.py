@@ -62,6 +62,23 @@ CADENCE_SAMPLES = 12
 # Seconds between a record's timestamp and its appearance in the API.
 DEFAULT_PUBLISH_LAG = 10
 MAX_PUBLISH_LAG = 300
+# Fields of a trip summary (sensor attributes and event data).
+TRIP_KEYS = (
+    "start",
+    "end",
+    "distance_km",
+    "duration_minutes",
+    "driving_minutes",
+    "stops",
+    "average_speed_kmh",
+    "start_odometer_km",
+    "end_odometer_km",
+    "start_level_percent",
+    "end_level_percent",
+    "level_used_percent",
+    "level_per_100km_percent",
+    "range_used_km",
+)
 # A car "on" without moving this long falls back to the plain movement logic
 # (guards against a position that stays missing for another reason).
 MAX_ON_WITHOUT_MOVEMENT = 7200
@@ -160,6 +177,8 @@ class Snapshot:
     latitude: float | None
     longitude: float | None
     plugged: bool | None
+    level: float | None = None
+    range_km: float | None = None
 
     @classmethod
     def from_record(cls, data: dict[str, Any]) -> "Snapshot":
@@ -182,6 +201,8 @@ class Snapshot:
             latitude=latitude,
             longitude=longitude,
             plugged=to_bool(data.get("plugged")),
+            level=to_float(data.get("level")),
+            range_km=to_float(data.get("range")),
         )
 
     @property
@@ -215,6 +236,17 @@ class VehicleStateTracker:
     still_since: datetime | None = None
     trip_start_time: datetime | None = None
     trip_start_odometer: float | None = None
+    trip_start_level: float | None = None
+    trip_start_range: float | None = None
+    # Seconds of the record intervals in which the car moved, and the number of
+    # times the trip went on after at least one interval standing still.
+    trip_driving_seconds: float = 0.0
+    trip_stops: int = 0
+    # Summary of the last finished trip, and how many trips ended in this run
+    # (the integration fires an event when the count goes up).
+    last_trip: dict[str, Any] | None = None
+    trips_ended: int = 0
+    _trip_paused: bool = False
     # None until the first usable record: Home Assistant shows it as unknown.
     state: str | None = None
     data_age: float | None = None
@@ -299,10 +331,26 @@ class VehicleStateTracker:
         self.last_movement_time = last_movement
         self.trip_start_time = trip_start
         self.trip_start_odometer = to_float(attributes.get("trip_start_odometer_km"))
+        self.trip_start_level = to_float(attributes.get("trip_start_level_percent"))
+        self.trip_start_range = to_float(attributes.get("trip_start_range_km"))
+        self.trip_driving_seconds = to_float(attributes.get("trip_driving_seconds")) or 0.0
+        stops = to_float(attributes.get("trip_stops"))
+        self.trip_stops = int(stops) if stops is not None else 0
+        # A trip saved while standing still counts its next movement as a stop.
+        self._trip_paused = attributes.get("moving") is not True
         # The car has stood still since its last recorded movement at the latest.
         if self.still_since is None or last_movement < self.still_since:
             self.still_since = last_movement
         return self._reevaluate()
+
+    def restore_last_trip(self, attributes: dict[str, Any] | None) -> bool:
+        """Bring back the last trip summary saved before a restart."""
+        if self.last_trip is not None or not attributes:
+            return False
+        if parse_time(attributes.get("start")) is None or parse_time(attributes.get("end")) is None:
+            return False
+        self.last_trip = {key: attributes.get(key) for key in TRIP_KEYS}
+        return True
 
     def _reevaluate(self) -> bool:
         old = self.state
@@ -365,19 +413,34 @@ class VehicleStateTracker:
             # Driving with the position withdrawn: the position is a parking position.
             self.position_hides_when_on = True
 
+        if self.moving:
+            if self.trip_start_time is None:
+                start = previous or snap
+                self.trip_start_time = start.record_time or record_time
+                self.trip_start_odometer = start.odometer
+                self.trip_start_level = start.level
+                self.trip_start_range = start.range_km
+                self.trip_driving_seconds = 0.0
+                self.trip_stops = 0
+                self._trip_paused = False
+            elif self._trip_paused:
+                self.trip_stops += 1
+                self._trip_paused = False
+            if self.last_interval is not None:
+                self.trip_driving_seconds += self.last_interval.seconds
+        elif self.trip_start_time is not None:
+            self._trip_paused = True
+
         if self.moving and self.position_hides_when_on and snap.has_position:
             # Moved during the interval but parked and switched off by now.
             self.last_movement_time = record_time
             self.moving = False
             self.still_since = record_time
-            self._end_trip()
+            self._end_trip(snap)
 
         if self.moving:
             self.last_movement_time = record_time
             self.still_since = None
-            if self.trip_start_time is None:
-                self.trip_start_time = previous.record_time if previous else record_time
-                self.trip_start_odometer = previous.odometer if previous else snap.odometer
         elif self.moving is False:
             if self.still_since is None:
                 # The car stood still for the whole interval that just ended.
@@ -444,9 +507,60 @@ class VehicleStateTracker:
         else:
             self.vehicle_data_age = max(0.0, (now - self.vehicle_time).total_seconds())
 
-    def _end_trip(self) -> None:
+    def _end_trip(self, snap: Snapshot | None = None) -> None:
+        if self.trip_start_time is not None:
+            self.last_trip = self._trip_summary(snap or self.snapshot)
+            self.trips_ended += 1
         self.trip_start_time = None
         self.trip_start_odometer = None
+        self.trip_start_level = None
+        self.trip_start_range = None
+        self.trip_driving_seconds = 0.0
+        self.trip_stops = 0
+        self._trip_paused = False
+
+    def _trip_summary(self, snap: Snapshot | None) -> dict[str, Any]:
+        """Summary of the trip that is ending (no positions).
+
+        The end is the last record that showed movement (or, for a car that hides
+        its position while on, the record in which it was back parked), so the
+        times are accurate to one record interval (about 3 minutes for VW).
+        """
+        start = self.trip_start_time
+        end = self.last_movement_time or self.last_record_time or start
+        if end < start:
+            end = start
+        distance = level_used = range_used = None
+        if snap is not None:
+            if snap.odometer is not None and self.trip_start_odometer is not None:
+                distance = max(0.0, snap.odometer - self.trip_start_odometer)
+            if snap.level is not None and self.trip_start_level is not None:
+                level_used = self.trip_start_level - snap.level
+            if snap.range_km is not None and self.trip_start_range is not None:
+                range_used = self.trip_start_range - snap.range_km
+        driving = self.trip_driving_seconds
+        average_speed = None
+        if distance is not None and driving > 0:
+            average_speed = round(distance * 3600 / driving, 1)
+        level_per_100 = None
+        if level_used is not None and distance:
+            level_per_100 = round(level_used * 100 / distance, 1)
+        return {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "distance_km": distance,
+            "duration_minutes": round((end - start).total_seconds() / 60, 1),
+            "driving_minutes": round(driving / 60, 1),
+            "stops": self.trip_stops,
+            "average_speed_kmh": average_speed,
+            "start_odometer_km": self.trip_start_odometer,
+            "end_odometer_km": snap.odometer if snap is not None else None,
+            "start_level_percent": self.trip_start_level,
+            "end_level_percent": snap.level if snap is not None else None,
+            "level_used_percent": level_used,
+            "level_per_100km_percent": level_per_100,
+            "range_used_km": range_used,
+        }
 
     def _evaluate(self) -> str | None:
         snap = self.snapshot
@@ -549,6 +663,10 @@ class VehicleStateTracker:
             "trip_start": self.trip_start_time.isoformat() if self.trip_start_time else None,
             "trip_start_odometer_km": self.trip_start_odometer,
             "trip_distance_km": trip_distance,
+            "trip_start_level_percent": self.trip_start_level,
+            "trip_start_range_km": self.trip_start_range,
+            "trip_driving_seconds": round(self.trip_driving_seconds),
+            "trip_stops": self.trip_stops,
             "last_movement": self.last_movement_time.isoformat()
             if self.last_movement_time
             else None,

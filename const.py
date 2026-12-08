@@ -27,6 +27,8 @@ CONF_STALE_AFTER = "stale_after"
 CONF_DIAGNOSTIC_LOG = "diagnostic_log"
 CONF_VEHICLE_TIME = "vehicle_time"
 CONF_TRACKER = "tracker"
+# Fired when the tracker closes a trip; data is the trip summary (no positions).
+EVENT_TRIP_ENDED = "tronity_trip_ended"
 
 DEFAULT_SMART_POLLING = True
 DEFAULT_DIAGNOSTIC_LOG = False

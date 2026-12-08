@@ -66,6 +66,7 @@ from what changes between two consecutive records: the odometer and the position
 | `moving` | Odometer or position changed between the last two records |
 | `vehicle_on` | Car switched on, for vehicles that withdraw their parking position while on (see below) |
 | `average_speed` | Straight-line distance over the last record interval, so it reads low on winding roads |
+| `last_trip` | Distance of the last finished trip, with its summary as attributes (see below) |
 | `last_record_timestamp` | Time of the last TRONITY record (when TRONITY last asked the car) |
 | `vehicle_last_update` | Time of the car's own data (option "vehicle data time", one extra request per record) |
 | `last_api_update`, `data_age`, `data_fresh` | When Home Assistant last fetched data and how old the record was |
@@ -85,6 +86,36 @@ timestamp (about 40 to 100 seconds for the VW ID.4) and times its polls accordin
 Limits: the resolution is one record interval. A stop shorter than that (a red light) is
 not visible. Without the position signal a car that is switched on but standing cannot be
 told from a parked one.
+
+### Trips
+
+TRONITY does not offer its trip history through the API (`/trips` answers 404), so the
+integration records trips itself. A trip starts with the first record that shows
+movement (its start is the record before) and ends when the car is parked: position
+back (VW), plugged in, or no movement for the trip end timeout. Times are accurate to
+one record interval, and a trip shorter than one interval may be missed.
+
+The `last_trip` sensor shows the distance; its attributes, which are also the data of
+the `tronity_trip_ended` event fired when a trip ends, are:
+
+| Attribute | Meaning |
+|---|---|
+| `start`, `end` | Start of the trip and its last record with movement |
+| `distance_km` | Odometer difference (whole kilometres) |
+| `duration_minutes`, `driving_minutes` | Whole trip, and the record intervals with movement |
+| `stops` | Times the trip went on after at least one interval standing still |
+| `average_speed_kmh` | Distance over driving time |
+| `start_level_percent`, `end_level_percent`, `level_used_percent`, `level_per_100km_percent` | Battery level |
+| `start_odometer_km`, `end_odometer_km`, `range_used_km` | Odometer and range |
+
+The event also carries `config_entry_id` and `vehicle` (the display name). Positions are
+never included. Example automation trigger:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: tronity_trip_ended
+```
 
 Options (Settings > Devices & Services > Tronity > Configure):
 
