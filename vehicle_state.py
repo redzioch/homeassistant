@@ -12,10 +12,16 @@ while parked and while driving.
 
 So the state machine works on what changes between two consecutive records:
 the odometer (whole kilometres) and the GPS position. It can tell a moving car
-from a standing one at the resolution of one record interval, but it cannot
-see the ignition, READY mode or a short stop at a red light. The ``ready``
-state is therefore never reported from this data; the constant exists so a
-future data source can use it.
+from a standing one at the resolution of one record interval, but it cannot see
+a short stop at a red light.
+
+VW reports only the parking position: while the car is switched on (and while
+driving) latitude and longitude are null, and they come back when the car is
+parked and switched off. Once the tracker has seen this pattern (position
+present at some time, and missing in a record that shows driving), it uses the
+presence of the position as an on/off signal: position back means parked,
+position missing without movement means the car is on (``ready``, or
+``temporary_stop`` during a trip).
 """
 from __future__ import annotations
 
@@ -53,6 +59,12 @@ DEFAULT_STALE_AFTER = 900
 MIN_CADENCE = 30
 MAX_CADENCE = 1800
 CADENCE_SAMPLES = 12
+# Seconds between a record's timestamp and its appearance in the API.
+DEFAULT_PUBLISH_LAG = 10
+MAX_PUBLISH_LAG = 300
+# A car "on" without moving this long falls back to the plain movement logic
+# (guards against a position that stays missing for another reason).
+MAX_ON_WITHOUT_MOVEMENT = 7200
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -210,7 +222,12 @@ class VehicleStateTracker:
     vehicle_data_age: float | None = None
     new_record: bool = False
     record_keys: list[str] = field(default_factory=list)
+    # Learned: this vehicle hides its position while switched on (VW does).
+    position_hides_when_on: bool = False
+    position_missing_since: datetime | None = None
+    _seen_position: bool = False
     _cadence_deltas: list[float] = field(default_factory=list)
+    _publish_lags: list[float] = field(default_factory=list)
 
     @property
     def cadence(self) -> float | None:
@@ -218,6 +235,24 @@ class VehicleStateTracker:
         if len(self._cadence_deltas) < 2:
             return None
         return min(MAX_CADENCE, max(MIN_CADENCE, median(self._cadence_deltas)))
+
+    @property
+    def publish_lag(self) -> float:
+        """Estimated seconds from a record's timestamp until the API serves it.
+
+        Based on how old each new record was when first seen; that is an upper
+        bound, so half a retry step is taken off.
+        """
+        if len(self._publish_lags) < 2:
+            return DEFAULT_PUBLISH_LAG
+        return min(MAX_PUBLISH_LAG, max(DEFAULT_PUBLISH_LAG, median(self._publish_lags) - 15))
+
+    @property
+    def vehicle_on(self) -> bool | None:
+        """Car switched on, from the position signal; None until learned."""
+        if not self.position_hides_when_on or self.snapshot is None:
+            return None
+        return not self.snapshot.has_position
 
     @property
     def trip_active(self) -> bool:
@@ -244,22 +279,32 @@ class VehicleStateTracker:
         """
         if not attributes or self.last_record_time is None:
             return False
+        learned_changed = False
+        if attributes.get("position_hides_when_on") is True and not self.position_hides_when_on:
+            self.position_hides_when_on = True
+            self._seen_position = True
+            learned_changed = True
         if self.last_movement_time is not None or self.moving:
-            return False
+            return self._reevaluate() if learned_changed else False
         last_movement = parse_time(attributes.get("last_movement"))
         trip_start = parse_time(attributes.get("trip_start"))
-        if last_movement is None or trip_start is None:
-            return False
-        if last_movement > self.last_record_time:
-            return False
-        if (self.last_record_time - last_movement).total_seconds() > self.config.trip_end_timeout:
-            return False
+        if (
+            last_movement is None
+            or trip_start is None
+            or last_movement > self.last_record_time
+            or (self.last_record_time - last_movement).total_seconds()
+            > self.config.trip_end_timeout
+        ):
+            return self._reevaluate() if learned_changed else False
         self.last_movement_time = last_movement
         self.trip_start_time = trip_start
         self.trip_start_odometer = to_float(attributes.get("trip_start_odometer_km"))
         # The car has stood still since its last recorded movement at the latest.
         if self.still_since is None or last_movement < self.still_since:
             self.still_since = last_movement
+        return self._reevaluate()
+
+    def _reevaluate(self) -> bool:
         old = self.state
         self.state = self._evaluate()
         return self.state != old
@@ -273,6 +318,9 @@ class VehicleStateTracker:
         else:
             self.new_record = False
         self._refresh_age(now)
+        if self.new_record and self.data_age is not None:
+            self._publish_lags.append(self.data_age)
+            del self._publish_lags[:-CADENCE_SAMPLES]
         self.state = self._evaluate()
         return self.state
 
@@ -302,6 +350,27 @@ class VehicleStateTracker:
         else:
             self.last_interval = None
             self.moving = None
+
+        if snap.has_position:
+            self._seen_position = True
+            self.position_missing_since = None
+        elif self.position_missing_since is None:
+            self.position_missing_since = record_time
+        if (
+            not self.position_hides_when_on
+            and self.moving
+            and self._seen_position
+            and not snap.has_position
+        ):
+            # Driving with the position withdrawn: the position is a parking position.
+            self.position_hides_when_on = True
+
+        if self.moving and self.position_hides_when_on and snap.has_position:
+            # Moved during the interval but parked and switched off by now.
+            self.last_movement_time = record_time
+            self.moving = False
+            self.still_since = record_time
+            self._end_trip()
 
         if self.moving:
             self.last_movement_time = record_time
@@ -397,6 +466,19 @@ class VehicleStateTracker:
         if snap.plugged:
             self._end_trip()
             return STATE_PARKED
+        if self.position_hides_when_on:
+            if snap.has_position:
+                self._end_trip()
+                return STATE_PARKED
+            on_since = self.position_missing_since
+            if self.last_movement_time is not None and (
+                on_since is None or self.last_movement_time > on_since
+            ):
+                on_since = self.last_movement_time
+            if on_since is not None and (
+                (self.last_record_time - on_since).total_seconds() <= MAX_ON_WITHOUT_MOVEMENT
+            ):
+                return STATE_TEMPORARY_STOP if self.trip_active else STATE_READY
         if self.still_since is None:
             return STATE_UNDETERMINED
         still_for = (self.last_record_time - self.still_since).total_seconds()
@@ -414,37 +496,40 @@ class VehicleStateTracker:
         self,
         now: datetime,
         base_interval: float,
-        margin: float = 10,
         min_delay: float = 15,
         overdue_retry: float = 30,
     ) -> float:
         """Seconds until the next poll, timed for when TRONITY should have a new record.
 
-        With ``base_interval`` shorter than the record cadence it never waits longer
-        than ``base_interval`` and never polls more often than once per
-        ``min_delay``; a late record is retried every ``overdue_retry`` seconds for
-        up to two cadences. With a longer ``base_interval`` it never polls more
+        Records appear in the API ``publish_lag`` seconds after their timestamp and
+        about every ``cadence`` seconds. With ``base_interval`` shorter than the
+        cadence it skips the polls that cannot return anything new: it waits until
+        the next record should be served (at most one cadence plus the lag), then
+        retries every ``min(overdue_retry, base_interval)`` seconds for up to two
+        cadences, after that every ``base_interval``. That is never more requests
+        than fixed polling. With a longer ``base_interval`` it never polls more
         often than ``base_interval`` and waits at most one cadence longer.
         """
         cadence = self.cadence
         if cadence is None or self.last_record_time is None:
             return base_interval
+        lag = self.publish_lag
         if base_interval >= cadence:
             # The user asked for polls no more often than base_interval: wait at
             # least that long, then land just after the next expected record.
             earliest = now + timedelta(seconds=base_interval)
-            behind = (earliest - self.last_record_time).total_seconds() - margin
+            behind = (earliest - self.last_record_time).total_seconds() - lag
             records = max(1, math.ceil(behind / cadence))
-            expected = self.last_record_time + timedelta(seconds=records * cadence + margin)
+            expected = self.last_record_time + timedelta(seconds=records * cadence + lag)
             delay = (expected - now).total_seconds()
             return max(base_interval, min(delay, base_interval + cadence))
-        expected = self.last_record_time + timedelta(seconds=cadence + margin)
+        expected = self.last_record_time + timedelta(seconds=cadence + lag)
         delay = (expected - now).total_seconds()
         if delay >= min_delay:
-            return min(delay, base_interval)
+            return min(delay, cadence + lag)
         overdue = -delay
         if overdue <= 2 * cadence:
-            return min(max(overdue_retry, min_delay), base_interval)
+            return max(min_delay, min(overdue_retry, base_interval))
         return base_interval
 
     def attributes(self) -> dict[str, Any]:
@@ -472,6 +557,9 @@ class VehicleStateTracker:
             "interval_odometer_delta_km": interval.odometer_delta_km if interval else None,
             "interval_distance_m": interval.distance_m if interval else None,
             "record_cadence_seconds": self.cadence,
+            "publish_lag_seconds": round(self.publish_lag),
+            "vehicle_on": self.vehicle_on,
+            "position_hides_when_on": self.position_hides_when_on,
             "data_age_seconds": round(self.data_age) if self.data_age is not None else None,
             "vehicle_data_time": self.vehicle_time.isoformat() if self.vehicle_time else None,
             "vehicle_data_age_seconds": round(self.vehicle_data_age)

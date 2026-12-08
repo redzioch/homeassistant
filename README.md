@@ -62,8 +62,9 @@ from what changes between two consecutive records: the odometer and the position
 
 | Entity | Meaning |
 |---|---|
-| `vehicle_state` | `parked`, `moving`, `temporary_stop`, `stationary`, `undetermined` or `stale` (`ready` is reserved for a data source that reports it) |
+| `vehicle_state` | `parked`, `ready`, `moving`, `temporary_stop`, `stationary`, `undetermined` or `stale` |
 | `moving` | Odometer or position changed between the last two records |
+| `vehicle_on` | Car switched on, for vehicles that withdraw their parking position while on (see below) |
 | `average_speed` | Straight-line distance over the last record interval, so it reads low on winding roads |
 | `last_record_timestamp` | Time of the last TRONITY record (when TRONITY last asked the car) |
 | `vehicle_last_update` | Time of the car's own data (option "vehicle data time", one extra request per record) |
@@ -72,8 +73,18 @@ from what changes between two consecutive records: the odometer and the position
 `speed`, `power`, `gear`, `consumption`, `driving`, `ignition` and `ready` entities are
 created only when the API delivers these fields for your vehicle.
 
+Some vehicles (VW) report only a parking position: latitude and longitude are null
+while the car is switched on and return when it is parked and off. After the first
+record that shows driving without a position, the integration uses this as an on/off
+signal: position back means `parked` at once (no waiting for the trip end timeout),
+position missing without movement means `ready`, or `temporary_stop` during a trip.
+
+The integration also learns how long TRONITY takes to serve a record after its
+timestamp (about 40 to 100 seconds for the VW ID.4) and times its polls accordingly.
+
 Limits: the resolution is one record interval. A stop shorter than that (a red light) is
-not visible, and a car that is switched on but standing cannot be told from a parked one.
+not visible. Without the position signal a car that is switched on but standing cannot be
+told from a parked one.
 
 Options (Settings > Devices & Services > Tronity > Configure):
 

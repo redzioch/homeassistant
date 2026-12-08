@@ -58,6 +58,15 @@ DERIVED_BINARY_SENSOR_ENTITIES = [
         },
     ),
     TronityDerivedBinarySensorDescription(
+        key="vehicle_on",
+        icon="mdi:car-key",
+        value_fn=lambda tracker: tracker.vehicle_on,
+        attrs_fn=lambda tracker: {
+            "source": "parking position withdrawn by the vehicle (learned after the "
+            "first drive without position); unknown until learned",
+        },
+    ),
+    TronityDerivedBinarySensorDescription(
         key="data_fresh",
         icon="mdi:database-clock",
         entity_category=EntityCategory.DIAGNOSTIC,

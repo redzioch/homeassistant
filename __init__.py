@@ -310,6 +310,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "moved_m": interval.distance_m if interval else None,
             "avg_speed_kmh": interval.average_speed_kmh if interval else None,
             "cadence_s": tracker.cadence,
+            "publish_lag_s": round(tracker.publish_lag),
+            "vehicle_on": tracker.vehicle_on,
             "vehicle_time": tracker.vehicle_time.isoformat()
             if tracker.vehicle_time
             else None,

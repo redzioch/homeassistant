@@ -238,6 +238,70 @@ class TestStateMachine(unittest.TestCase):
         self.assertIsNone(self.tracker.update(data, T0))
 
 
+class TestVwPositionSignal(unittest.TestCase):
+    """Replays the VW ID.4 drive of 2026-12-08 (odometer and position presence
+    from the diagnostic log; coordinates are synthetic)."""
+
+    DRIVE = [
+        # minute, odometer, position present, plugged, expected state
+        (0, 80151, True, True, vs.STATE_PARKED),
+        (3, 80151, True, True, vs.STATE_PARKED),
+        (12, 80151, False, False, None),  # unplugged, car woken: not learned yet
+        (15, 80151, False, False, None),
+        (18, 80154, False, False, vs.STATE_MOVING),  # learns: driving without position
+        (21, 80155, False, False, vs.STATE_MOVING),
+        (24, 80155, True, False, vs.STATE_PARKED),  # stop with the car switched off
+        (27, 80155, False, False, vs.STATE_READY),  # switched on, not moving yet
+        (30, 80157, False, False, vs.STATE_MOVING),
+        (33, 80159, True, False, vs.STATE_PARKED),  # arrived and switched off
+        (36, 80159, True, False, vs.STATE_PARKED),
+    ]
+
+    def setUp(self):
+        self.tracker = vs.VehicleStateTracker()
+
+    def test_replay_drive(self):
+        for minute, odometer, has_pos, plugged, expected in self.DRIVE:
+            data = record(
+                minute,
+                odometer=odometer,
+                lat=LAT if has_pos else None,
+                lon=LON if has_pos else None,
+                plugged=plugged,
+            )
+            state = feed(self.tracker, data)
+            if expected is not None:
+                self.assertEqual(state, expected, f"minute {minute}")
+        self.assertTrue(self.tracker.position_hides_when_on)
+        self.assertFalse(self.tracker.trip_active)
+        self.assertFalse(self.tracker.moving)
+
+    def test_after_learning_unplug_and_wake_is_ready(self):
+        self.test_replay_drive()
+        state = feed(self.tracker, record(60, odometer=80159, lat=None, lon=None))
+        self.assertEqual(state, vs.STATE_READY)
+        self.assertTrue(self.tracker.vehicle_on)
+
+    def test_on_too_long_without_movement_falls_back(self):
+        self.test_replay_drive()
+        for minute in range(60, 60 + 130, 3):
+            state = feed(self.tracker, record(minute, odometer=80159, lat=None, lon=None))
+        self.assertEqual(state, vs.STATE_PARKED)
+
+    def test_missing_position_alone_does_not_learn(self):
+        # Position never seen (no location scope): no on/off signal is learned.
+        feed(self.tracker, record(0, odometer=1000, lat=None, lon=None))
+        feed(self.tracker, record(3, odometer=1003, lat=None, lon=None))
+        self.assertFalse(self.tracker.position_hides_when_on)
+        self.assertIsNone(self.tracker.vehicle_on)
+
+    def test_learned_flag_restored(self):
+        feed(self.tracker, record(0, lat=None, lon=None))
+        self.tracker.restore({"position_hides_when_on": True})
+        self.assertTrue(self.tracker.position_hides_when_on)
+        self.assertEqual(self.tracker.state, vs.STATE_READY)
+
+
 class TestRestore(unittest.TestCase):
     def setUp(self):
         self.tracker = vs.VehicleStateTracker(
@@ -290,14 +354,29 @@ class TestPolling(unittest.TestCase):
         feed(fresh, record(0))
         self.assertEqual(fresh.next_poll_delay(T0, 60), 60)
 
-    def test_poll_is_timed_after_expected_record(self):
+    def test_publish_lag_learned(self):
+        # Each record was first seen 30 s after its timestamp; half a retry is taken off.
+        self.assertEqual(self.tracker.publish_lag, 15)
+
+    def test_poll_skips_until_next_record_is_served(self):
         last = T0 + timedelta(minutes=6)
-        # 170 s before the next record is due: wait the base interval.
-        self.assertEqual(self.tracker.next_poll_delay(last + timedelta(seconds=10), 60), 60)
-        # 40 s before: wait until 10 s after the expected record.
+        # Record seen 30 s after its timestamp: the next one is served at 180 + 15 s.
         self.assertEqual(
-            self.tracker.next_poll_delay(last + timedelta(seconds=140), 60), 50
+            self.tracker.next_poll_delay(last + timedelta(seconds=30), 60), 165
         )
+        self.assertEqual(
+            self.tracker.next_poll_delay(last + timedelta(seconds=140), 60), 55
+        )
+
+    def test_short_interval_never_more_requests_than_fixed(self):
+        last = T0 + timedelta(minutes=6)
+        now = last + timedelta(seconds=30)
+        polls, t = 0, now
+        # Simulate one cadence: count polls until the next record is due.
+        while (t - last).total_seconds() < 180 + 15:
+            t += timedelta(seconds=self.tracker.next_poll_delay(t, 60))
+            polls += 1
+        self.assertLessEqual(polls, 3)
 
     def test_overdue_record_retries_then_backs_off(self):
         last = T0 + timedelta(minutes=6)
@@ -320,7 +399,7 @@ class TestPolling(unittest.TestCase):
         now = last + timedelta(seconds=5)
         delay = self.tracker.next_poll_delay(now, 600)
         since_record = (now + timedelta(seconds=delay) - last).total_seconds() % 180
-        self.assertAlmostEqual(since_record, 10, delta=1)
+        self.assertAlmostEqual(since_record, self.tracker.publish_lag, delta=1)
 
     def test_never_faster_than_min_delay(self):
         last = T0 + timedelta(minutes=6)
