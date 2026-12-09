@@ -302,6 +302,20 @@ class TronityDerivedSensorEntity(SensorEntity, TronityEntity):
 class TronityVehicleStateSensorEntity(TronityDerivedSensorEntity, RestoreEntity):
     """Vehicle state that resumes an open trip after a Home Assistant restart."""
 
+    # Change with every poll: kept out of the recorder (restore does not use it).
+    _unrecorded_attributes = frozenset(
+        {
+            "source",
+            "data_age_seconds",
+            "publish_lag_seconds",
+            "record_cadence_seconds",
+            "interval_seconds",
+            "interval_odometer_delta_km",
+            "interval_distance_m",
+            "vehicle_data_age_seconds",
+        }
+    )
+
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()

@@ -62,6 +62,8 @@ CADENCE_SAMPLES = 12
 # Seconds between a record's timestamp and its appearance in the API.
 DEFAULT_PUBLISH_LAG = 10
 MAX_PUBLISH_LAG = 300
+# Faster odometer changes between two records are bad readings, not driving.
+MAX_PLAUSIBLE_SPEED_KMH = 250
 # Fields of a trip summary (sensor attributes and event data).
 TRIP_KEYS = (
     "start",
@@ -149,6 +151,14 @@ def to_bool(value: Any) -> bool | None:
     return None
 
 
+def _odometer_plausible(delta_km: float, seconds: float) -> bool:
+    """False for an odometer change no car can make between two records."""
+    if delta_km < 0:
+        return False
+    hours = max(seconds, 1) / 3600
+    return delta_km / hours <= MAX_PLAUSIBLE_SPEED_KMH
+
+
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in metres."""
     r = 6371000.0
@@ -195,9 +205,13 @@ class Snapshot:
             latitude == 0 and longitude == 0
         ):
             latitude = longitude = None
+        odometer = to_float(data.get("odometer"))
+        if odometer is not None and odometer <= 0:
+            # A zero or negative odometer is a missing reading, not a position.
+            odometer = None
         return cls(
             record_time=record_time,
-            odometer=to_float(data.get("odometer")),
+            odometer=odometer,
             latitude=latitude,
             longitude=longitude,
             plugged=to_bool(data.get("plugged")),
@@ -273,7 +287,7 @@ class VehicleStateTracker:
         """Estimated seconds from a record's timestamp until the API serves it.
 
         Based on how old each new record was when first seen; that is an upper
-        bound, so half a retry step is taken off.
+        bound, so 15 seconds are taken off.
         """
         if len(self._publish_lags) < 2:
             return DEFAULT_PUBLISH_LAG
@@ -395,6 +409,15 @@ class VehicleStateTracker:
         if previous is not None and previous.record_time is not None:
             self.last_interval = self._interval(previous, snap)
             self.moving = self.last_interval.moved
+            if previous.odometer is not None and (
+                snap.odometer is None
+                or not _odometer_plausible(
+                    snap.odometer - previous.odometer, self.last_interval.seconds
+                )
+            ):
+                # Keep the last good reading as the reference, so one bad or
+                # missing value cannot turn the next good one into a jump.
+                snap.odometer = previous.odometer
         else:
             self.last_interval = None
             self.moving = None
@@ -458,8 +481,8 @@ class VehicleStateTracker:
         odometer_delta = None
         if previous.odometer is not None and current.odometer is not None:
             odometer_delta = current.odometer - previous.odometer
-            if odometer_delta < 0:
-                # An odometer never runs backwards: treat as bad data.
+            if not _odometer_plausible(odometer_delta, seconds):
+                # Backwards or faster than a car drives: a bad reading, not movement.
                 odometer_delta = None
         distance = None
         if previous.has_position and current.has_position:
@@ -615,7 +638,6 @@ class VehicleStateTracker:
         now: datetime,
         base_interval: float,
         min_delay: float = 15,
-        overdue_retry: float = 30,
     ) -> float:
         """Seconds until the next poll, timed for when TRONITY should have a new record.
 
@@ -623,9 +645,8 @@ class VehicleStateTracker:
         about every ``cadence`` seconds. With ``base_interval`` shorter than the
         cadence it skips the polls that cannot return anything new: it waits until
         the next record should be served (at most one cadence plus the lag), then
-        retries every ``min(overdue_retry, base_interval)`` seconds for up to two
-        cadences, after that every ``base_interval``. That is never more requests
-        than fixed polling. With a longer ``base_interval`` it never polls more
+        retries every ``base_interval`` seconds. Polls are never closer together than
+        ``base_interval``, so there are never more requests than with fixed polling. With a longer ``base_interval`` it never polls more
         often than ``base_interval`` and waits at most one cadence longer.
         """
         cadence = self.cadence
@@ -641,14 +662,12 @@ class VehicleStateTracker:
             expected = self.last_record_time + timedelta(seconds=records * cadence + lag)
             delay = (expected - now).total_seconds()
             return max(base_interval, min(delay, base_interval + cadence))
+        floor = max(min_delay, base_interval)
         expected = self.last_record_time + timedelta(seconds=cadence + lag)
         delay = (expected - now).total_seconds()
-        if delay >= min_delay:
-            return min(delay, cadence + lag)
-        overdue = -delay
-        if overdue <= 2 * cadence:
-            return max(min_delay, min(overdue_retry, base_interval))
-        return base_interval
+        # Not before the next record is expected, and never sooner than the
+        # interval the user set; an overdue record is retried at that interval.
+        return max(floor, min(delay, cadence + lag))
 
     def attributes(self) -> dict[str, Any]:
         """Extra state attributes for the vehicle state sensor (no positions)."""

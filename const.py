@@ -13,6 +13,8 @@ CONF_POLL_INTERVAL = "poll_interval"
 DEFAULT_POLL_INTERVAL = 60
 MIN_POLL_INTERVAL = 60
 MAX_POLL_INTERVAL = 86400
+# Seconds the optional charge endpoint is left alone after a server error.
+CHARGE_ERROR_BACKOFF = 300
 
 CONF_AUTH_URL = "https://api.tronity.tech/authentication"
 CONF_VEHICLES_URL = "https://api.tronity.tech/tronity/vehicles/"

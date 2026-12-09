@@ -193,6 +193,9 @@ class TronityDerivedBinarySensorEntity(TronityEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         return self.entity_description.value_fn(self._tracker)
 
+    # Changes with every poll: kept out of the recorder.
+    _unrecorded_attributes = frozenset({"data_age_seconds", "stale_after_seconds"})
+
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         if self.entity_description.attrs_fn is None:

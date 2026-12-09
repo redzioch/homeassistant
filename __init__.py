@@ -32,6 +32,7 @@ from .const import (
     CONF_POLL_INTERVAL,
     DEFAULT_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
+    CHARGE_ERROR_BACKOFF,
     MAX_POLL_INTERVAL,
     CONF_AUTH_URL,
     CONF_DATA_COORDINATOR,
@@ -382,7 +383,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _LOGGER.debug("Tronity charge endpoint rate limited")
                     return
                 if response.status >= 500:
-                    return  # retried with the next poll
+                    # Server trouble: do not add a request to every poll meanwhile.
+                    vehicle_time_blocked_until = now + timedelta(
+                        seconds=max(poll_interval, CHARGE_ERROR_BACKOFF)
+                    )
+                    return
                 if response.status >= 400:
                     last_vehicle_time_record = record_stamp
                     return

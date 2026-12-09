@@ -224,9 +224,44 @@ class TestStateMachine(unittest.TestCase):
         self.assertIsNone(self.tracker.last_interval.odometer_delta_km)
         self.assertFalse(self.tracker.moving)  # position known and unchanged
 
+    def test_zero_odometer_reading_is_not_a_trip(self):
+        for minute in (0, 3):
+            feed(self.tracker, record(minute, odometer=80187))
+        feed(self.tracker, record(6, odometer=0))
+        feed(self.tracker, record(9, odometer=80187))
+        self.assertEqual(self.tracker.trips_ended, 0)
+        self.assertIsNone(self.tracker.last_trip)
+        self.assertFalse(self.tracker.moving)
+        self.assertEqual(self.tracker.snapshot.odometer, 80187)
+
+    def test_low_odometer_glitch_is_not_a_trip(self):
+        for minute in (0, 3):
+            feed(self.tracker, record(minute, odometer=80187))
+        feed(self.tracker, record(6, odometer=80100))
+        feed(self.tracker, record(9, odometer=80187))
+        self.assertEqual(self.tracker.trips_ended, 0)
+        self.assertFalse(self.tracker.moving)
+
+    def test_high_odometer_glitch_is_not_a_trip_and_does_not_stick(self):
+        for minute in (0, 3):
+            feed(self.tracker, record(minute, odometer=80187))
+        feed(self.tracker, record(6, odometer=99999))
+        self.assertFalse(self.tracker.moving)
+        feed(self.tracker, record(9, odometer=80187))
+        self.assertFalse(self.tracker.moving)
+        self.assertEqual(self.tracker.trips_ended, 0)
+        # Real driving afterwards is still seen.
+        feed(self.tracker, record(12, odometer=80190, lat=LAT + 0.03))
+        self.assertTrue(self.tracker.moving)
+
+    def test_long_gap_with_real_distance_is_plausible(self):
+        feed(self.tracker, record(0, odometer=80187))
+        feed(self.tracker, record(120, odometer=80387, lat=LAT + 1))
+        self.assertTrue(self.tracker.moving)
+
     def test_null_false_zero_fields_are_kept_apart(self):
         feed(self.tracker, record(0, odometer=0, plugged=None))
-        self.assertEqual(self.tracker.snapshot.odometer, 0.0)
+        self.assertIsNone(self.tracker.snapshot.odometer)  # 0 km is no reading
         self.assertIsNone(self.tracker.snapshot.plugged)
         feed(self.tracker, record(3, odometer=0, plugged=False))
         self.assertIs(self.tracker.snapshot.plugged, False)
@@ -364,8 +399,9 @@ class TestPolling(unittest.TestCase):
         self.assertEqual(
             self.tracker.next_poll_delay(last + timedelta(seconds=30), 60), 165
         )
+        # Record due in 55 s, but never sooner than the interval the user set.
         self.assertEqual(
-            self.tracker.next_poll_delay(last + timedelta(seconds=140), 60), 55
+            self.tracker.next_poll_delay(last + timedelta(seconds=140), 60), 60
         )
 
     def test_short_interval_never_more_requests_than_fixed(self):
@@ -378,10 +414,10 @@ class TestPolling(unittest.TestCase):
             polls += 1
         self.assertLessEqual(polls, 3)
 
-    def test_overdue_record_retries_then_backs_off(self):
+    def test_overdue_record_retried_at_user_interval(self):
         last = T0 + timedelta(minutes=6)
         self.assertEqual(
-            self.tracker.next_poll_delay(last + timedelta(seconds=200), 60), 30
+            self.tracker.next_poll_delay(last + timedelta(seconds=200), 60), 60
         )
         self.assertEqual(
             self.tracker.next_poll_delay(last + timedelta(seconds=800), 60), 60
@@ -401,10 +437,20 @@ class TestPolling(unittest.TestCase):
         since_record = (now + timedelta(seconds=delay) - last).total_seconds() % 180
         self.assertAlmostEqual(since_record, self.tracker.publish_lag, delta=1)
 
-    def test_never_faster_than_min_delay(self):
+    def test_never_faster_than_user_interval(self):
         last = T0 + timedelta(minutes=6)
-        delay = self.tracker.next_poll_delay(last + timedelta(seconds=185), 60)
-        self.assertGreaterEqual(delay, 15)
+        for offset in range(0, 1200, 5):
+            delay = self.tracker.next_poll_delay(last + timedelta(seconds=offset), 60)
+            self.assertGreaterEqual(delay, 60, offset)
+
+    def test_late_records_never_more_requests_than_fixed(self):
+        # Records stop after the last one: count polls over 20 minutes.
+        last = T0 + timedelta(minutes=6)
+        t, polls = last + timedelta(seconds=30), 0
+        while (t - last).total_seconds() < 1230:
+            t += timedelta(seconds=self.tracker.next_poll_delay(t, 60))
+            polls += 1
+        self.assertLessEqual(polls, 20)
 
 
 if __name__ == "__main__":

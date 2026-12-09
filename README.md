@@ -93,7 +93,12 @@ TRONITY does not offer its trip history through the API (`/trips` answers 404), 
 integration records trips itself. A trip starts with the first record that shows
 movement (its start is the record before) and ends when the car is parked: position
 back (VW), plugged in, or no movement for the trip end timeout. Times are accurate to
-one record interval, and a trip shorter than one interval may be missed. With the VW
+one record interval, and a trip shorter than one interval may be missed. The trip end
+timeout counts in record time: if the car stops sending records, the trip stays open
+(the state turns `stale`) until the next record arrives. A trip that is open when Home
+Assistant restarts is resumed, unless its last movement is older than the trip end
+timeout by then; such a trip is not reported. Odometer readings of zero, running
+backwards or implying more than 250 km/h are treated as bad data. With the VW
 position signal a single kilometre on the odometer while the car is on already counts,
 so short trips of one or two kilometres are recorded too.
 
@@ -122,7 +127,8 @@ triggers:
 Options (Settings > Devices & Services > Tronity > Configure):
 
 - **Time polls to TRONITY record cadence**: polls shortly after a new record is expected.
-  With a poll interval shorter than the cadence this means fewer requests than fixed
+  Polls are never closer together than the poll interval, and an overdue record is
+  retried at that interval. With a poll interval shorter than the cadence this means fewer requests than fixed
   polling; with a longer interval it never polls more often than the interval you set.
 - **Movement threshold**, **trip end timeout**, **stale after**: thresholds of the state machine.
 - **Read the car's own data time**: off by default, costs one request per new record.
